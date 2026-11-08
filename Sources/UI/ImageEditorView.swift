@@ -229,9 +229,9 @@ public struct ImageEditorView: View {
             // Mode Picker Toolbar
             HStack {
                 Picker("Mode", selection: $vm.currentMode) {
-                    Text("✂️ Crop").tag(EditorMode.crop)
-                    Text("✏️ Annotate & Redact").tag(EditorMode.annotate)
-                    Text("🎛️ Adjust").tag(EditorMode.adjust)
+                    Text("✂ Crop").tag(EditorMode.crop)
+                    Text("✏ Annotate & Redact").tag(EditorMode.annotate)
+                    Text("🎛 Adjust").tag(EditorMode.adjust)
                     Text("🎨 Add Background").tag(EditorMode.background)
                 }
                 .pickerStyle(.segmented)

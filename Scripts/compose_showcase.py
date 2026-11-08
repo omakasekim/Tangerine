@@ -61,8 +61,8 @@ def create_showcase():
     # Top Right Badges
     badges = [
         ("✦ Fully Unlocked (No Limits)", (255, 140, 20, 40), (255, 150, 40, 180), (255, 190, 80, 255)),
-        ("⚡︎ 47/47 Tests Passed", (40, 160, 90, 40), (50, 180, 100, 180), (120, 240, 160, 255)),
-        (" Native & 100% Offline", (50, 60, 80, 70), (120, 140, 180, 120), (210, 220, 240, 255)),
+        ("⚡ 47/47 Tests Passed", (40, 160, 90, 40), (50, 180, 100, 180), (120, 240, 160, 255)),
+        (" Native & 100% Offline", (50, 60, 80, 70), (120, 140, 180, 120), (210, 220, 240, 255)),
     ]
     cur_x = W - 24
     for text, fill_col, border_col, text_col in reversed(badges):
@@ -178,10 +178,10 @@ def create_showcase():
         sy += 20
 
         features = [
-            ("✂️ Aspect Presets", "1:1 Square, 4:3, 16:9, 3:2, Freeform"),
+            ("✂ Aspect Presets", "1:1 Square, 4:3, 16:9, 3:2, Freeform"),
             ("📐 Pixel Precision", "Custom W × H inputs (800 × 800 px)"),
-            ("✏️ Redact & Annotate", "Black box privacy & yellow highlighter"),
-            ("🎛️ Adjust & Color", "Brightness, Contrast, Saturation sliders"),
+            ("✏ Redact & Annotate", "Black box privacy & yellow highlighter"),
+            ("🎛 Adjust & Color", "Brightness, Contrast, Saturation sliders"),
             ("🎨 Add Background", "Padding & solid/gradient backdrop fills"),
             ("💾 Direct Overwrite", "Save cropped copy or replace original")
         ]
