@@ -34,8 +34,9 @@ public struct WebDragHandler: Sendable {
             for url in urls where !url.isFileURL {
                 // If it's a web URL (http / https)
                 if url.scheme == "http" || url.scheme == "https" {
-                    let ext = url.pathExtension.isEmpty ? "jpg" : url.pathExtension
-                    let filename = "Web_Download_\(Int(Date().timeIntervalSince1970)).\(ext)"
+                    let rawExt = url.pathExtension
+                    let safeExt = (try? PathGuard.sanitizeExtension(rawExt)) ?? "jpg"
+                    let filename = "Web_Download_\(Int(Date().timeIntervalSince1970)).\(safeExt)"
                     let targetURL = downloadsDir.appendingPathComponent(filename)
                     if let data = try? Data(contentsOf: url) {
                         if (try? data.write(to: targetURL)) != nil {

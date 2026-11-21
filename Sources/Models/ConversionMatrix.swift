@@ -1,13 +1,27 @@
 import Foundation
 
 public struct ConversionMatrix: Sendable {
+    public static func normalizeExtension(_ ext: String) -> String {
+        var lower = ext.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.hasPrefix(".") {
+            lower = String(lower.dropFirst())
+        }
+        switch lower {
+        case "jpeg": return "jpg"
+        case "gz", "tgz": return "gzip"
+        case "yml": return "yaml"
+        case "markdown": return "md"
+        case "tif": return "tiff"
+        default: return lower
+        }
+    }
+
     public static func validTargets(for category: FileCategory, currentExtension ext: String = "") -> [String] {
-        let normExt = ext.lowercased()
+        let normExt = normalizeExtension(ext)
         switch category {
         case .image:
             var list = ["JPG", "PNG", "WEBP", "HEIC", "TIFF", "AVIF", "BMP", "PDF", "ICO", "ICNS"]
-            let norm = (normExt == "jpeg" ? "jpg" : normExt).uppercased()
-            list.removeAll { $0 == norm }
+            list.removeAll { $0 == normExt.uppercased() }
             return list
 
         case .video:
@@ -26,15 +40,14 @@ public struct ConversionMatrix: Sendable {
         case .document:
             // Strictly NO JPG/PNG for documents! Only genuine working targets.
             var list = ["PDF", "DOCX", "HTML", "TXT", "MD", "EPUB", "RTF"]
-            let norm = (normExt == "markdown" ? "md" : normExt).uppercased()
-            list.removeAll { $0 == norm }
+            list.removeAll { $0 == normExt.uppercased() }
             return list
 
         case .epub:
             return ["PDF", "DOCX", "TXT", "MD", "HTML", "RTF"]
 
         case .spreadsheet:
-            var list = ["CSV", "TSV", "JSON", "PDF"]
+            var list = ["CSV", "TSV", "JSON", "JSONL", "YAML", "PDF"]
             list.removeAll { $0 == normExt.uppercased() }
             return list
 
@@ -48,8 +61,7 @@ public struct ConversionMatrix: Sendable {
 
         case .archive:
             var list = ["ZIP", "TAR", "GZIP"]
-            let norm = (normExt == "gz" || normExt == "tgz" ? "gzip" : normExt).uppercased()
-            list.removeAll { $0 == norm }
+            list.removeAll { $0 == normExt.uppercased() }
             return list
 
         case .vector:
@@ -83,13 +95,20 @@ public struct ConversionMatrix: Sendable {
     }
 
     public static func validTargets(for sourceExtension: String) -> [String] {
-        let cat = FileCategory.detect(from: [URL(fileURLWithPath: "test.\(sourceExtension.lowercased())")])
-        return validTargets(for: cat, currentExtension: sourceExtension)
+        guard let safeSrc = try? PathGuard.sanitizeExtension(sourceExtension) else {
+            return []
+        }
+        let cat = FileCategory.detect(from: [URL(fileURLWithPath: "test.\(safeSrc)")])
+        return validTargets(for: cat, currentExtension: safeSrc)
     }
 
     public static func isValid(from sourceExtension: String, to targetExtension: String) -> Bool {
-        let targets = validTargets(for: sourceExtension).map { $0.lowercased() }
-        let normTarget = (targetExtension == "jpeg" ? "jpg" : (targetExtension == "gz" ? "gzip" : targetExtension)).lowercased()
+        guard let safeSrc = try? PathGuard.sanitizeExtension(sourceExtension),
+              let safeTarget = try? PathGuard.sanitizeExtension(targetExtension) else {
+            return false
+        }
+        let targets = validTargets(for: safeSrc).map { $0.lowercased() }
+        let normTarget = normalizeExtension(safeTarget)
         return targets.contains(normTarget)
     }
 

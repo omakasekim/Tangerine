@@ -6,12 +6,24 @@ import UniformTypeIdentifiers
 import PDFKit
 
 public struct ImageProcessor: Sendable {
-    public static func convert(urls: [URL], toExtension ext: String, quality: Double = 0.88) async throws -> [URL] {
+    public static func convert(
+        urls: [URL],
+        toExtension ext: String,
+        quality: Double = 0.88,
+        outputDirectory: URL? = nil,
+        overwrite: Bool = false,
+        stripMetadata: Bool = false
+    ) async throws -> [URL] {
         var results: [URL] = []
-        let targetExt = ext.lowercased()
+        let targetExt = try PathGuard.sanitizeExtension(ext)
 
         for url in urls {
-            let outputURL = destinationURL(for: url, newExtension: targetExt)
+            let outputURL = try PathGuard.safeDestinationURL(
+                for: url,
+                newExtension: targetExt,
+                outputDirectory: outputDirectory,
+                overwrite: overwrite
+            )
 
             if targetExt == "pdf" {
                 // Image to PDF
@@ -27,25 +39,35 @@ public struct ImageProcessor: Sendable {
                 // Fallback via NSImage
                 if let nsImage = NSImage(contentsOf: url),
                    let cg = nsImage.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-                    try writeCGImage(cg, to: outputURL, format: targetExt, quality: quality)
+                    try writeCGImage(cg, to: outputURL, format: targetExt, quality: quality, stripMetadata: stripMetadata)
                     results.append(outputURL)
                 }
                 continue
             }
 
-            try writeCGImage(cgImage, to: outputURL, format: targetExt, quality: quality)
+            try writeCGImage(cgImage, to: outputURL, format: targetExt, quality: quality, stripMetadata: stripMetadata)
             results.append(outputURL)
         }
 
         return results
     }
 
-    public static func compress(urls: [URL], quality: Double = 0.65) async throws -> [URL] {
+    public static func compress(
+        urls: [URL],
+        quality: Double = 0.65,
+        outputDirectory: URL? = nil,
+        overwrite: Bool = false
+    ) async throws -> [URL] {
         var results: [URL] = []
         for url in urls {
-            let ext = url.pathExtension.lowercased()
-            let base = url.deletingPathExtension().lastPathComponent
-            let outputURL = url.deletingLastPathComponent().appendingPathComponent("\(base)_compressed.\(ext)")
+            let ext = (try? PathGuard.sanitizeExtension(url.pathExtension)) ?? "png"
+            let outputURL = try PathGuard.safeDestinationURL(
+                for: url,
+                newExtension: ext,
+                outputDirectory: outputDirectory,
+                suffix: "_compressed",
+                overwrite: overwrite
+            )
 
             guard let imageSource = CGImageSourceCreateWithURL(url as CFURL, nil),
                   let cgImage = CGImageSourceCreateImageAtIndex(imageSource, 0, nil) else {
@@ -58,12 +80,21 @@ public struct ImageProcessor: Sendable {
         return results
     }
 
-    public static func stripMetadata(urls: [URL]) async throws -> [URL] {
+    public static func stripMetadata(
+        urls: [URL],
+        outputDirectory: URL? = nil,
+        overwrite: Bool = false
+    ) async throws -> [URL] {
         var results: [URL] = []
         for url in urls {
-            let ext = url.pathExtension.lowercased()
-            let base = url.deletingPathExtension().lastPathComponent
-            let outputURL = url.deletingLastPathComponent().appendingPathComponent("\(base)_nometa.\(ext)")
+            let ext = (try? PathGuard.sanitizeExtension(url.pathExtension)) ?? "png"
+            let outputURL = try PathGuard.safeDestinationURL(
+                for: url,
+                newExtension: ext,
+                outputDirectory: outputDirectory,
+                suffix: "_nometa",
+                overwrite: overwrite
+            )
 
             guard let imageSource = CGImageSourceCreateWithURL(url as CFURL, nil),
                   let cgImage = CGImageSourceCreateImageAtIndex(imageSource, 0, nil) else {
@@ -77,12 +108,21 @@ public struct ImageProcessor: Sendable {
         return results
     }
 
-    public static func cropSquare(urls: [URL]) async throws -> [URL] {
+    public static func cropSquare(
+        urls: [URL],
+        outputDirectory: URL? = nil,
+        overwrite: Bool = false
+    ) async throws -> [URL] {
         var results: [URL] = []
         for url in urls {
-            let ext = url.pathExtension.lowercased()
-            let base = url.deletingPathExtension().lastPathComponent
-            let outputURL = url.deletingLastPathComponent().appendingPathComponent("\(base)_cropped.\(ext)")
+            let ext = (try? PathGuard.sanitizeExtension(url.pathExtension)) ?? "png"
+            let outputURL = try PathGuard.safeDestinationURL(
+                for: url,
+                newExtension: ext,
+                outputDirectory: outputDirectory,
+                suffix: "_cropped",
+                overwrite: overwrite
+            )
 
             guard let imageSource = CGImageSourceCreateWithURL(url as CFURL, nil),
                   let cgImage = CGImageSourceCreateImageAtIndex(imageSource, 0, nil) else {
@@ -102,12 +142,22 @@ public struct ImageProcessor: Sendable {
         return results
     }
 
-    public static func addBackground(urls: [URL], bgColor: NSColor = .white) async throws -> [URL] {
+    public static func addBackground(
+        urls: [URL],
+        bgColor: NSColor = .white,
+        outputDirectory: URL? = nil,
+        overwrite: Bool = false
+    ) async throws -> [URL] {
         var results: [URL] = []
         for url in urls {
-            let ext = url.pathExtension.lowercased()
-            let base = url.deletingPathExtension().lastPathComponent
-            let outputURL = url.deletingLastPathComponent().appendingPathComponent("\(base)_with_bg.\(ext)")
+            let ext = (try? PathGuard.sanitizeExtension(url.pathExtension)) ?? "png"
+            let outputURL = try PathGuard.safeDestinationURL(
+                for: url,
+                newExtension: ext,
+                outputDirectory: outputDirectory,
+                suffix: "_with_bg",
+                overwrite: overwrite
+            )
 
             guard let imageSource = CGImageSourceCreateWithURL(url as CFURL, nil),
                   let cgImage = CGImageSourceCreateImageAtIndex(imageSource, 0, nil) else {
@@ -165,9 +215,14 @@ public struct ImageProcessor: Sendable {
             throw NSError(domain: "Tangerine", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to create image destination for \(utType.identifier)"])
         }
 
-        let options: [CFString: Any] = [
-            kCGImageDestinationLossyCompressionQuality: quality
+        var options: [CFString: Any] = [
+            kCGImageDestinationLossyCompressionQuality: max(0.05, min(1.0, quality))
         ]
+        if stripMetadata {
+            options[kCGImageDestinationMetadata] = CGImageMetadataCreateMutable()
+            options[kCGImageMetadataShouldExcludeGPS] = true
+            options[kCGImageMetadataShouldExcludeXMP] = true
+        }
 
         CGImageDestinationAddImage(destination, image, options as CFDictionary)
         if !CGImageDestinationFinalize(destination) {
@@ -192,14 +247,29 @@ public struct ImageProcessor: Sendable {
         return pdfData as Data
     }
 
-    public static func destinationURL(for sourceURL: URL, newExtension: String) -> URL {
-        let folder = sourceURL.deletingLastPathComponent()
-        let name = sourceURL.deletingPathExtension().lastPathComponent
+    public static func destinationURL(
+        for sourceURL: URL,
+        newExtension: String,
+        outputDirectory: URL? = nil,
+        overwrite: Bool = false
+    ) -> URL {
+        if let safe = try? PathGuard.safeDestinationURL(
+            for: sourceURL,
+            newExtension: newExtension,
+            outputDirectory: outputDirectory,
+            overwrite: overwrite
+        ) {
+            return safe
+        }
+        let folder = outputDirectory ?? sourceURL.deletingLastPathComponent()
+        let name = PathGuard.sanitizeFilenameComponent(sourceURL.deletingPathExtension().lastPathComponent, fallback: "converted")
         var target = folder.appendingPathComponent("\(name).\(newExtension)")
-        var counter = 1
-        while FileManager.default.fileExists(atPath: target.path) {
-            target = folder.appendingPathComponent("\(name)_\(counter).\(newExtension)")
-            counter += 1
+        if !overwrite {
+            var counter = 1
+            while FileManager.default.fileExists(atPath: target.path) {
+                target = folder.appendingPathComponent("\(name)_\(counter).\(newExtension)")
+                counter += 1
+            }
         }
         return target
     }

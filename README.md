@@ -1,20 +1,20 @@
-#  Tangerine for macOS
+# Tangerine for macOS
 
 **Tangerine** converts and processes files right where you are in Finder—no extra windows, no web uploads, 100% private and on-device.
 
 ---
 
-##  Features
+## Features
 
 * **Instant Radial Wheel**: Hold a modifier key while dragging files in Finder to summon an interactive radial wheel around your mouse cursor.
-  * **`⇧ Shift`**: **Format Conversions** (PNG, JPG, WebP, HEIC, AVIF, TIFF, PDF, MP4, MP3, ICO, ICNS, HWPX, AAC, 7Z, etc.)
-  * **`⌘ Command`**: **File Tools** (Compress, Strip Metadata, Crop, Mute, Trim, Snapshot, Split, Merge, Extract)
-  * **`⌃ Control`**: **File Actions** (AirDrop, Floating Shelf, Copy, Move, Copy Path, Terminal)
+  * **`Shift`**: **Format Conversions** (PNG, JPG, WebP, HEIC, AVIF, TIFF, PDF, MP4, MP3, ICO, ICNS, CSV, TSV, JSON, JSONL, YAML, SVG, etc.)
+  * **`Command`**: **File Tools** (Compress, Strip Metadata, Crop, Mute, Trim, Snapshot, Split, Merge, Extract)
+  * **`Control`**: **File Actions** (AirDrop, Floating Shelf, Copy, Move, Copy Path, Terminal)
 * **Two-Sided Donut (Flip Side)**: Press `Tab` or use mouse scroll wheel to flip the radial wheel between Side 1 (primary formats) and Side 2 (tools and actions) on the fly.
 * **Watch Folders**: Automatically convert incoming files in designated directories with settling detection (ignores incomplete downloads, `.crdownload`, and Finder copying sentinels).
 * **Recent Conversions & Undo**: Track completed conversion history in the Drop Zone window with one-click "Undo" that safely moves output files to the macOS Trash.
 * **Direct Web Drag**: Drag images and URLs directly out of Chrome, Safari, Firefox, and Edge into Tangerine to automatically fetch and convert them.
-* **Command-Line Interface (`tangerine`)**: Full CLI tool built-in (`tangerine convert`, `tangerine watch`, `tangerine formats`).
+* **Command-Line Interface (`tangerine-cli`)**: Full headless CLI built-in (`convert`, `tool`, `inspect`, `validate`, `watch`, `formats`, `version`) with structured `--json` output.
 * **Tangerine Citrus Aesthetics**: Frosted glassmorphic wedges with Tangerine orange glow and polar hit-testing.
 * **Tangerine Menu Bar Icon**: Custom menu bar icon styled after the citrus wheel with support for both vibrant orange and monochrome template modes.
 * **Drop Zone / Simulator Window**: Test and use the radial wheel directly from the menu bar anytime, or manage Watch Folders and Recent Conversions.
@@ -23,47 +23,75 @@
 
 ---
 
-##  Command-Line Interface (`tangerine`)
+## What's New in 0.2.0
 
-Tangerine includes a fast, native CLI installed at `~/.local/bin/tangerine`:
+* **Headless CLI & Structured JSON Output (`--json`)**:
+  * Added `tool`, `inspect`, `validate`, and `version` subcommands to `tangerine-cli`, plus `--json`, `--overwrite`, and `--strip-metadata` flags.
+  * Added `ConversionEngine.runHeadlessConvert` and `ConversionEngine.runHeadlessTool` returning `Codable` `ConversionBatchReport` payloads with per-file input/output byte counts and execution duration.
+* **Archive & Path Security Hardening (`PathGuard`)**:
+  * Pre-extraction inspection for ZIP, TAR, and `.tar.gz` archives blocks Zip-Slip (`../`), Tar-Slip, absolute paths, and symlink targets escaping the extraction root.
+  * Filename component sanitization strips NUL/control characters, neutralizes leading hyphens and path separators, enforces UTF-8 byte limits, and verifies destination directory containment.
+* **Expanded Format & Engine Support**:
+  * **Structured Data**: RFC 4180 CSV/TSV parser and serializer supporting quoted delimiters and escaped quotes with cross-conversion between `CSV`, `TSV`, `JSON`, `JSONL`, and `YAML`.
+  * **Subtitles**: Full cue parser and converter across `ASS`/`SSA` (with override tag stripping), `SRT`, `VTT`, and plain `TXT`.
+  * **CAD (`DXF`)**: Native parser for `LINE`, `CIRCLE`, `ARC`, `LWPOLYLINE`, and `TEXT`/`MTEXT` entities rendering vector `SVG` and `PDF` output.
+  * **Multi-Page TIFF & Safe HTML Export**: `PDFProcessor` exports multi-page TIFF images at configurable DPI (`72..600`) and escapes HTML entities during PDF-to-HTML conversion.
+
+---
+
+## Command-Line Interface (`tangerine-cli`)
+
+Tangerine includes a native CLI (`tangerine-cli`, linked as `~/.local/bin/tangerine` when installed via `Scripts/build_app.sh`):
 
 ```bash
-# Convert files to any supported format
-tangerine convert photo.heic --to jpg
-tangerine convert document.pdf --to png
-tangerine convert recording.mov --to mp4
+# Check CLI version in JSON format
+swift run tangerine-cli version --json
+
+# List all supported categories and target formats
+swift run tangerine-cli formats
+swift run tangerine-cli formats --json
+
+# Inspect file category, valid conversion targets, and metadata
+swift run tangerine-cli inspect Resources/MenuBarIcon.png --json
+
+# Convert files with quality, metadata stripping, output directory, and JSON report
+swift run tangerine-cli convert photo.png --to jpg --quality 85 --strip-metadata -o ./out --json
+swift run tangerine-cli convert document.pdf --to tiff --dpi 300 -o ./out --json
+
+# Run headless file tools (compress, strip-metadata, crop-square, add-bg, split, merge, extract)
+swift run tangerine-cli tool compress photo.png -o ./out --json
+swift run tangerine-cli tool split document.pdf -o ./out --json
+swift run tangerine-cli tool merge page1.pdf page2.pdf -o ./out --json
+
+# Validate archives against Zip-Slip / Tar-Slip path traversal before extraction
+swift run tangerine-cli validate archive.zip --json
 
 # Watch a folder and automatically convert incoming files
-tangerine watch ~/Downloads/Incoming --to pdf
-
-# List all supported formats and categories
-tangerine formats
+swift run tangerine-cli watch ~/Downloads/Incoming --to pdf
 ```
 
 ---
 
-##  Building & Running
+## Building & Testing
 
-### Option 1: Run the bundled application
+### Build and test with Swift Package Manager
 ```bash
-open Tangerine.app
+swift build
+swift test
+DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test
+python3 Scripts/verify_pipeline.py
 ```
 
-### Option 2: Build from source with the build script
+### Build and package the macOS application bundle
 ```bash
 ./Scripts/build_app.sh
 ```
 
-### Option 3: Swift Package Manager
-```bash
-DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift run
-```
-
 ---
 
-##  Permissions
+## Permissions
 
 To enable global drag & modifier key monitoring while in Finder, grant **Accessibility** permission:
 1. Open **System Settings > Privacy & Security > Accessibility**.
 2. Enable **Tangerine**.
-*(Alternatively, use the built-in **Drop Zone** window to convert files without Accessibility permissions).*
+*(Alternatively, use the built-in **Drop Zone** window or `tangerine-cli` without Accessibility permissions).*

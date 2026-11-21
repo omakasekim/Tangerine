@@ -4,7 +4,7 @@ import AppKit
 import AVFoundation
 import PDFKit
 
-public struct FileMetadataItem: Identifiable, Sendable {
+public struct FileMetadataItem: Identifiable, Codable, Equatable, Sendable {
     public let id: String
     public let category: String
     public let key: String
@@ -18,7 +18,7 @@ public struct FileMetadataItem: Identifiable, Sendable {
     }
 }
 
-public struct FileMetadataRecord: Sendable {
+public struct FileMetadataRecord: Codable, Equatable, Sendable {
     public let url: URL
     public var title: String
     public var author: String
@@ -138,7 +138,6 @@ public struct MetadataReader: Sendable {
     }
 
     private static func readNativeMetadata(for url: URL) -> FileMetadataRecord {
-        let ext = url.pathExtension.lowercased()
         let cat = FileCategory.detect(from: [url])
 
         var items: [FileMetadataItem] = []
