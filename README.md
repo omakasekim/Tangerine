@@ -23,6 +23,10 @@
 
 ---
 
+## What's New in 0.3.1
+
+* **Builds on more Xcode versions**: `swift test` no longer fails on Xcode releases that lack a separate Swift Testing plugin directory (such as Xcode 26.6).
+
 ## What's New in 0.3.0
 
 * **ZIP symlink escape fix**: `PathGuard.validateArchive` only checked symlink targets for TAR archives. ZIP members were checked by name only, so `ditto -x -k` would restore a ZIP symlink such as `up -> ../../outside` or `passwd -> /etc/passwd` into the extraction folder. ZIP symlink members are now read back (`zipinfo -s` plus the stored target) and get the same escape checks as TAR links; extraction is refused before anything is written.

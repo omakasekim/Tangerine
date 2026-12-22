@@ -2,6 +2,12 @@
 
 All notable changes to Tangerine are documented in this file.
 
+## [0.3.1] - 2026-12-22
+
+### Fixed
+- `swift test` failed on Xcode installs without a separate `usr/lib/swift/host/plugins/testing` directory (for example Xcode 26.6 on GitHub's macOS runners) with `error: unexpected input file`, because `Package.swift` always passed that path to `-plugin-path`. The flag is now added only when the directory exists.
+- App bundle version `0.3.1` (build 4).
+
 ## [0.3.0] - 2026-12-22
 
 ### Security

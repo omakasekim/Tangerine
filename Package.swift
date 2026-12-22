@@ -14,12 +14,14 @@ var testLinkerSettings: [LinkerSetting] = []
 
 if FileManager.default.fileExists(atPath: xcodePluginsPath) {
     sharedSwiftSettings.append(.unsafeFlags(["-plugin-path", xcodePluginsPath]))
-    testSwiftSettings.append(.unsafeFlags([
-        "-plugin-path", xcodePluginsPath,
-        "-plugin-path", xcodeTestingPluginsPath,
-        "-F", xcodeFrameworksPath,
-        "-I", xcodeLibPath
-    ]))
+    var testFlags = ["-plugin-path", xcodePluginsPath]
+    // Not every Xcode ships a separate testing plugin directory (Xcode 26.6 does not);
+    // passing a missing path makes the driver treat it as an input file and fail.
+    if FileManager.default.fileExists(atPath: xcodeTestingPluginsPath) {
+        testFlags += ["-plugin-path", xcodeTestingPluginsPath]
+    }
+    testFlags += ["-F", xcodeFrameworksPath, "-I", xcodeLibPath]
+    testSwiftSettings.append(.unsafeFlags(testFlags))
     testLinkerSettings.append(.unsafeFlags([
         "-F", xcodeFrameworksPath,
         "-L", xcodeLibPath,
