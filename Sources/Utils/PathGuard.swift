@@ -212,15 +212,24 @@ public struct PathGuard: Sendable {
 
     /// Validates an array of relative archive member paths (and optional symlink targets)
     /// against Zip-Slip / Tar-Slip traversal, absolute paths, control bytes, and escaping symlinks.
+    /// Every link here is a symbolic link; use the `isHardLink` overload for TAR hard links.
     public static func validateArchiveEntryPaths(_ entries: [(path: String, linkTarget: String?)]) throws {
+        try validateArchiveEntryPaths(entries.map { (path: $0.path, linkTarget: $0.linkTarget, isHardLink: false) })
+    }
+
+    /// Validates archive members. A symbolic link's target is resolved from the link's own
+    /// directory; a hard link's target is another member path, so it is resolved from the
+    /// archive root (as `tar` does). Both must stay inside the root and must not pass through
+    /// another link member.
+    public static func validateArchiveEntryPaths(_ entries: [(path: String, linkTarget: String?, isHardLink: Bool)]) throws {
         // Members that are links; nothing may be extracted underneath one, because a link
         // that legitimately points at the root would let a nested link step outside it.
         var linkPaths = Set<String>()
-        for (rawPath, linkTarget) in entries where !(linkTarget ?? "").isEmpty {
+        for (rawPath, linkTarget, _) in entries where !(linkTarget ?? "").isEmpty {
             linkPaths.insert(normalizedMemberPath(rawPath))
         }
 
-        for (rawPath, linkTarget) in entries {
+        for (rawPath, linkTarget, isHardLink) in entries {
             let trimmed = rawPath.trimmingCharacters(in: .newlines)
             if trimmed.isEmpty { continue }
 
@@ -272,8 +281,18 @@ public struct PathGuard: Sendable {
                 if target.hasPrefix("/") || target.contains("\\") {
                     throw PathGuardError.unsafeSymlinkTarget(entry: trimmed, target: target)
                 }
-                // Resolve target relative to parent directory of the entry
-                let entryDirDepth = max(0, depth - 1)
+                if isHardLink {
+                    // A hard link names another member; going through a link member on the way could
+                    // leave the root even when the path looks contained. Linking to a link member is fine.
+                    let targetParts = normalizedMemberPath(target).split(separator: "/")
+                    if targetParts.count > 1 {
+                        for end in 1..<targetParts.count where linkPaths.contains(targetParts[0..<end].joined(separator: "/")) {
+                            throw PathGuardError.unsafeSymlinkTarget(entry: trimmed, target: target)
+                        }
+                    }
+                }
+                // A symlink resolves from the parent directory of the entry, a hard link from the archive root.
+                let entryDirDepth = isHardLink ? 0 : max(0, depth - 1)
                 var currentDepth = entryDirDepth
                 for comp in target.split(separator: "/", omittingEmptySubsequences: true) {
                     if comp == "." {
@@ -438,7 +457,7 @@ public struct PathGuard: Sendable {
         return entries
     }
 
-    private static func listTarEntries(at archiveURL: URL) throws -> [(path: String, linkTarget: String?)] {
+    private static func listTarEntries(at archiveURL: URL) throws -> [(path: String, linkTarget: String?, isHardLink: Bool)] {
         let process = Process()
         let stdout = Pipe()
         let stderr = Pipe()
@@ -480,18 +499,20 @@ public struct PathGuard: Sendable {
             .components(separatedBy: .newlines)
             .filter { !$0.isEmpty }
 
-        var entries: [(path: String, linkTarget: String?)] = []
+        var entries: [(path: String, linkTarget: String?, isHardLink: Bool)] = []
         for (idx, name) in rawNames.enumerated() {
             var linkTarget: String? = nil
+            var isHardLink = false
             if idx < verboseLines.count {
                 let vLine = verboseLines[idx]
                 if vLine.hasPrefix("l"), let arrowRange = vLine.range(of: " -> ") {
                     linkTarget = String(vLine[arrowRange.upperBound...])
                 } else if vLine.hasPrefix("h"), let linkRange = vLine.range(of: " link to ") {
                     linkTarget = String(vLine[linkRange.upperBound...])
+                    isHardLink = true
                 }
             }
-            entries.append((name, linkTarget))
+            entries.append((name, linkTarget, isHardLink))
         }
         return entries
     }

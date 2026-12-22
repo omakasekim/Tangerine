@@ -23,6 +23,10 @@
 
 ---
 
+## What's New in 0.4.0
+
+* **TAR hard link check from the archive root**: a hard link's target names another member, and `tar` resolves it from the archive root. `PathGuard` used to resolve it from the hard link's own folder, so `a/b/h link to ../secret.txt` passed. Hard link targets are now resolved from the root with the same escape checks, and a hard link that reaches through another link member is rejected.
+
 ## What's New in 0.3.2
 
 * **Builds on more Xcode versions**: `swift test` works with `DEVELOPER_DIR` pointing at any full Xcode (including Xcode 26.6, where it used to fail with `unexpected input file`) as well as with the Command Line Tools selected.
@@ -39,7 +43,7 @@
   * Added `tool`, `inspect`, `validate`, and `version` subcommands to `tangerine-cli`, plus `--json`, `--overwrite`, and `--strip-metadata` flags.
   * Added `ConversionEngine.runHeadlessConvert` and `ConversionEngine.runHeadlessTool` returning `Codable` `ConversionBatchReport` payloads with per-file input/output byte counts and execution duration.
 * **Archive & Path Security Hardening (`PathGuard`)**:
-  * Pre-extraction inspection for ZIP, TAR, and `.tar.gz` archives blocks Zip-Slip (`../`), Tar-Slip, absolute paths, and symlink targets escaping the extraction root.
+  * Pre-extraction inspection for ZIP, TAR, and `.tar.gz` archives blocks Zip-Slip (`../`), Tar-Slip, absolute paths, symlink targets escaping the extraction root (resolved from the link's folder), and TAR hard link targets escaping it (resolved from the archive root).
   * Filename component sanitization strips NUL/control characters, neutralizes leading hyphens and path separators, enforces UTF-8 byte limits, and verifies destination directory containment.
 * **Expanded Format & Engine Support**:
   * **Structured Data**: RFC 4180 CSV/TSV parser and serializer supporting quoted delimiters and escaped quotes with cross-conversion between `CSV`, `TSV`, `JSON`, `JSONL`, and `YAML`.

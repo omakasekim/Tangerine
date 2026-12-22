@@ -2,6 +2,16 @@
 
 All notable changes to Tangerine are documented in this file.
 
+## [0.4.0] - 2026-12-22
+
+### Security
+- `PathGuard` resolved TAR hard link targets from the hard link's own directory, like a symlink. A hard link target is another member path, and `tar` resolves it from the archive root, so `a/b/h link to ../secret.txt` (outside the root) and `a/b/c/h link to a/../../etc/passwd` passed validation. `tar` itself then refused the `..` member, but only after extracting the members before it. Hard link targets are now resolved from the archive root with the same checks (no absolute paths, backslashes, control bytes, or climbing above the root), and a hard link whose target passes through another link member (`d/up -> ..`, then `h link to d/up/x`) is rejected. A hard link to a symlink member itself is still allowed.
+- `PathGuard.validateArchiveEntryPaths` gained an overload taking `(path, linkTarget, isHardLink)`; the existing `(path, linkTarget)` form treats every link as a symlink, as before.
+
+### Tests
+- `TarHardlinkGuardTests` (7 XCTest cases) builds hostile hard links with a small ustar writer, plus a real `tar -c` archive with a deep hard link that must pass and extract. 3 of the 6 archive cases failed on 0.3.2. 67 -> 74 XCTest, 8 Swift Testing.
+- App bundle version `0.4.0` (build 6).
+
 ## [0.3.2] - 2026-12-22
 
 ### Fixed
