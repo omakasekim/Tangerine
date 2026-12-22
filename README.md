@@ -23,9 +23,9 @@
 
 ---
 
-## What's New in 0.3.1
+## What's New in 0.3.2
 
-* **Builds on more Xcode versions**: `swift test` no longer fails on Xcode releases that lack a separate Swift Testing plugin directory (such as Xcode 26.6).
+* **Builds on more Xcode versions**: `swift test` works with `DEVELOPER_DIR` pointing at any full Xcode (including Xcode 26.6, where it used to fail with `unexpected input file`) as well as with the Command Line Tools selected.
 
 ## What's New in 0.3.0
 

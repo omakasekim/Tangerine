@@ -12,16 +12,20 @@ var sharedSwiftSettings: [SwiftSetting] = []
 var testSwiftSettings: [SwiftSetting] = []
 var testLinkerSettings: [LinkerSetting] = []
 
-if FileManager.default.fileExists(atPath: xcodePluginsPath) {
+// These flags let `swift build`/`swift test` find Xcode's macro and Swift Testing plugins when
+// the active developer directory is the Command Line Tools. When DEVELOPER_DIR already selects
+// a full Xcode they are unnecessary, and on some toolchains (Swift 6.3 / Xcode 26.6) the extra
+// `-plugin-path` reaches the link step and fails with "unexpected input file".
+let developerDirIsExplicit = ProcessInfo.processInfo.environment["DEVELOPER_DIR"].map { !$0.isEmpty } ?? false
+
+if !developerDirIsExplicit && FileManager.default.fileExists(atPath: xcodePluginsPath) {
     sharedSwiftSettings.append(.unsafeFlags(["-plugin-path", xcodePluginsPath]))
-    var testFlags = ["-plugin-path", xcodePluginsPath]
-    // Not every Xcode ships a separate testing plugin directory (Xcode 26.6 does not);
-    // passing a missing path makes the driver treat it as an input file and fail.
-    if FileManager.default.fileExists(atPath: xcodeTestingPluginsPath) {
-        testFlags += ["-plugin-path", xcodeTestingPluginsPath]
-    }
-    testFlags += ["-F", xcodeFrameworksPath, "-I", xcodeLibPath]
-    testSwiftSettings.append(.unsafeFlags(testFlags))
+    testSwiftSettings.append(.unsafeFlags([
+        "-plugin-path", xcodePluginsPath,
+        "-plugin-path", xcodeTestingPluginsPath,
+        "-F", xcodeFrameworksPath,
+        "-I", xcodeLibPath
+    ]))
     testLinkerSettings.append(.unsafeFlags([
         "-F", xcodeFrameworksPath,
         "-L", xcodeLibPath,

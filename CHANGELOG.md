@@ -2,6 +2,12 @@
 
 All notable changes to Tangerine are documented in this file.
 
+## [0.3.2] - 2026-12-22
+
+### Fixed
+- The 0.3.1 fix was based on a wrong diagnosis: the Swift Testing plugin directory does exist on Xcode 26.6, and `swift test` still failed there with `error: unexpected input file` after compiling the tests. `Package.swift` now adds its Xcode plugin and framework search flags only when `DEVELOPER_DIR` is not set, the Command Line Tools case they exist for. With `DEVELOPER_DIR` pointing at Xcode the package builds with no extra flags. CI sets `DEVELOPER_DIR`. Verified locally both ways: Xcode (`DEVELOPER_DIR` set) and Command Line Tools (unset).
+- App bundle version `0.3.2` (build 5).
+
 ## [0.3.1] - 2026-12-22
 
 ### Fixed
