@@ -213,6 +213,13 @@ public struct PathGuard: Sendable {
     /// Validates an array of relative archive member paths (and optional symlink targets)
     /// against Zip-Slip / Tar-Slip traversal, absolute paths, control bytes, and escaping symlinks.
     public static func validateArchiveEntryPaths(_ entries: [(path: String, linkTarget: String?)]) throws {
+        // Members that are links; nothing may be extracted underneath one, because a link
+        // that legitimately points at the root would let a nested link step outside it.
+        var linkPaths = Set<String>()
+        for (rawPath, linkTarget) in entries where !(linkTarget ?? "").isEmpty {
+            linkPaths.insert(normalizedMemberPath(rawPath))
+        }
+
         for (rawPath, linkTarget) in entries {
             let trimmed = rawPath.trimmingCharacters(in: .newlines)
             if trimmed.isEmpty { continue }
@@ -246,6 +253,15 @@ public struct PathGuard: Sendable {
                 }
             }
 
+            if !linkPaths.isEmpty {
+                let parts = normalizedMemberPath(trimmed).split(separator: "/")
+                if parts.count > 1 {
+                    for end in 1..<parts.count where linkPaths.contains(parts[0..<end].joined(separator: "/")) {
+                        throw PathGuardError.unsafeArchiveEntry(trimmed)
+                    }
+                }
+            }
+
             // Check symlink / hardlink target escapes
             if let target = linkTarget, !target.isEmpty {
                 for scalar in target.unicodeScalars {
@@ -273,6 +289,14 @@ public struct PathGuard: Sendable {
                 }
             }
         }
+    }
+
+    /// Member path without "." components, empty components or a trailing slash.
+    private static func normalizedMemberPath(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .newlines)
+            .split(separator: "/", omittingEmptySubsequences: true)
+            .filter { $0 != "." }
+            .joined(separator: "/")
     }
 
     /// Inspects a ZIP or TAR/GZIP/TGZ archive on disk before extraction and throws if unsafe.
@@ -327,18 +351,89 @@ public struct PathGuard: Sendable {
             fallback.waitUntilExit()
             if fallback.terminationStatus == 0 {
                 let text = String(data: fbData, encoding: .utf8) ?? ""
-                return text.components(separatedBy: .newlines).compactMap { line in
-                    line.isEmpty ? nil : (line, nil)
-                }
+                let names = text.components(separatedBy: .newlines).filter { !$0.isEmpty }
+                return try attachZipLinkTargets(names: names, archiveURL: archiveURL)
             }
             let errMsg = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "exit code \(process.terminationStatus)"
             throw PathGuardError.archiveInspectionFailed(errMsg)
         }
 
         let text = String(data: outData, encoding: .utf8) ?? ""
+        let names = text.components(separatedBy: .newlines).filter { !$0.isEmpty }
+        return try attachZipLinkTargets(names: names, archiveURL: archiveURL)
+    }
+
+    private static func runCapturingOutput(_ executable: String, _ arguments: [String]) -> (status: Int32, output: Data) {
+        let process = Process()
+        let stdout = Pipe()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        process.standardOutput = stdout
+        process.standardError = Pipe()
+        do {
+            try process.run()
+        } catch {
+            return (-1, Data())
+        }
+        let data = stdout.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return (process.terminationStatus, data)
+    }
+
+    /// ZIP members carry their Unix mode, and `ditto -x -k` restores symlink members as real
+    /// symlinks. Reads each member's mode from `zipinfo -s` (same order as `zipinfo -1`) and the
+    /// stored target of every symlink member, so ZIP links get the same escape checks as TAR links.
+    /// Fails closed when symlinks are present but cannot be matched to names or read back.
+    private static func attachZipLinkTargets(
+        names: [String],
+        archiveURL: URL
+    ) throws -> [(path: String, linkTarget: String?)] {
+        let listing = runCapturingOutput("/usr/bin/zipinfo", ["-s", "--", archiveURL.path])
+        let lines = (String(data: listing.output, encoding: .utf8) ?? "")
+            .components(separatedBy: .newlines)
+            .filter { line in
+                !line.isEmpty
+                    && !line.hasPrefix("Archive:")
+                    && !line.hasPrefix("Zip file size:")
+                    && !line.hasPrefix("Empty zipfile")
+                    && line.range(of: #"^\d+ files?, "#, options: .regularExpression) == nil
+            }
+        let hasSymlink = lines.contains { $0.hasPrefix("l") }
+        guard hasSymlink else {
+            return names.map { ($0, nil) }
+        }
+        guard listing.status < 2, lines.count == names.count else {
+            throw PathGuardError.archiveInspectionFailed("could not match ZIP symlink members to their names")
+        }
+
         var entries: [(path: String, linkTarget: String?)] = []
-        for line in text.components(separatedBy: .newlines) where !line.isEmpty {
-            entries.append((line, nil))
+        entries.reserveCapacity(names.count)
+        for (name, line) in zip(names, lines) {
+            guard line.hasPrefix("l") else {
+                entries.append((name, nil))
+                continue
+            }
+            let fields = line.split(separator: " ", omittingEmptySubsequences: true)
+            guard fields.count > 3, let expectedSize = Int(fields[3]) else {
+                throw PathGuardError.archiveInspectionFailed("unreadable ZIP symlink member '\(name)'")
+            }
+            // unzip treats member arguments as wildcard patterns; bracket-escape them.
+            var pattern = ""
+            for ch in name {
+                switch ch {
+                case "[": pattern += "[[]"
+                case "*": pattern += "[*]"
+                case "?": pattern += "[?]"
+                default: pattern.append(ch)
+                }
+            }
+            let read = runCapturingOutput("/usr/bin/unzip", ["-p", "--", archiveURL.path, pattern])
+            guard read.status == 0, read.output.count == expectedSize,
+                  let target = String(data: read.output, encoding: .utf8) else {
+                throw PathGuardError.archiveInspectionFailed("could not read target of ZIP symlink '\(name)'")
+            }
+            // An empty target never resolves; treat it as unsafe rather than as "not a link".
+            entries.append((name, target.isEmpty ? "/" : target))
         }
         return entries
     }

@@ -23,6 +23,12 @@
 
 ---
 
+## What's New in 0.3.0
+
+* **ZIP symlink escape fix**: `PathGuard.validateArchive` only checked symlink targets for TAR archives. ZIP members were checked by name only, so `ditto -x -k` would restore a ZIP symlink such as `up -> ../../outside` or `passwd -> /etc/passwd` into the extraction folder. ZIP symlink members are now read back (`zipinfo -s` plus the stored target) and get the same escape checks as TAR links; extraction is refused before anything is written.
+* **Links under links**: an archive member nested beneath another link member (for example `d/l -> ..` followed by `d/l/x -> ..`) is now rejected for both ZIP and TAR.
+* **CI**: the pipeline now builds the package and runs the XCTest and Swift Testing suites on macOS.
+
 ## What's New in 0.2.0
 
 * **Headless CLI & Structured JSON Output (`--json`)**:

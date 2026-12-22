@@ -2,6 +2,20 @@
 
 All notable changes to Tangerine are documented in this file.
 
+## [0.3.0] - 2026-12-22
+
+### Security
+- `PathGuard.validateArchive` never looked at symlink members in ZIP archives (only their names), while `ditto -x -k` restores them as real symlinks. A ZIP holding `up -> ../../outside` or `passwd -> /etc/passwd` passed validation and the escaping link was written into the extraction folder. ZIP symlink members are now identified from `zipinfo -s` and their stored targets read back with `unzip -p`, then checked like TAR links. Inspection fails closed if symlinks are present but cannot be matched to member names or read.
+- `PathGuard.validateArchiveEntryPaths` now rejects any member nested beneath a link member, closing a link-chaining bypass (`d/l -> ..`, then `d/l/x -> ..`).
+
+### Changed
+- CI now builds the Swift package and runs the test suites on macOS.
+- Marked the bundled ExifTool distribution (`Resources/ExifTool`) as vendored so GitHub reports the repository language as Swift instead of Perl.
+- App bundle version `0.3.0` (build 3) in `Scripts/build_app.sh`.
+
+### Tests
+- Added `ZipSymlinkGuardTests` (5 tests: escaping and absolute ZIP symlinks rejected, extraction refused before writing, contained ZIP symlinks with wildcard characters in names still allowed, link chaining rejected). 67 XCTest + 8 Swift Testing tests pass.
+
 ## [0.2.0] - 2026-11-20
 
 ### Added
