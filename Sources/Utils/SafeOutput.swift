@@ -51,7 +51,15 @@ public enum SafeOutput {
     }
 
     private static func discard(_ staged: URL) {
-        try? FileManager.default.removeItem(at: staged.deletingLastPathComponent())
+        let folder = staged.deletingLastPathComponent()
+        guard (try? FileManager.default.removeItem(at: folder)) == nil else { return }
+        // Folders unpacked from an ISO or archive can be write-protected. Links are not followed.
+        let items = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: nil)
+        while let item = items?.nextObject() as? URL {
+            var info = stat()
+            if lstat(item.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR { chmod(item.path, 0o700) }
+        }
+        try? FileManager.default.removeItem(at: folder)
     }
 
     private static func finish(_ staged: URL, _ destination: URL, _ overwrite: Bool, _ protecting: [URL]) throws -> URL {

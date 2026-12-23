@@ -18,6 +18,7 @@ All notable changes to Tangerine are documented in this file.
 - CSV files with Windows line endings became a single row, and repeated, unnamed or extra columns were dropped. JSON, JSONL and YAML lost nested lists, types and lines that are not objects. Text in Korean, UTF-16 and other encodings became empty.
 - Converting an archive packed the archive itself instead of its contents. File names starting with `@`, and non-English names in TAR files when started from Finder, now work. New EPUB files follow the format, and EPUB files can be read.
 - An output folder that did not exist yet was refused below `/private`, `/tmp` and `/var`.
+- Converting an ISO image, or any archive with write-protected folders, left a hidden folder behind.
 - Media tools ignored the output folder. The command line changed the settings and watch rules of the app, and skipped unknown options and files starting with a dash without a word.
 
 ### Fixed: bundled helpers
@@ -34,7 +35,7 @@ All notable changes to Tangerine are documented in this file.
 ### Changed
 - Tools and formats that never worked are gone from the menus: speed, split, crop and redact for video; normalize, visualize, channels and bleep; organize; and conversions of fonts, 3D models, maps, slides and Excel files, which can be packed as ZIP.
 - WebM needs an installed `ffmpeg` (`brew install ffmpeg`); the bundled one has no VP9 encoder. `.ogg` files hold Opus when no `ffmpeg` with libvorbis is installed.
-- `tangerine-cli formats` and Settings > Formats list what is not available on this Mac and why.
+- `tangerine-cli formats` and Settings > Formats & Quality list what is not available on this Mac and why.
 
 ### Tests
 - The suites no longer show the wheel, play a sound or clear the conversion history of the person running them.

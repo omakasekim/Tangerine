@@ -163,4 +163,14 @@ final class HelperToolsTests: XCTestCase {
             XCTAssertTrue(report.results.first?.error?.contains("libopus") == true, report.results.first?.error ?? "")
         }
     }
+
+    func testWriteProtectedArchiveFoldersLeaveNothingBehind() async throws {
+        let content = file("content")
+        try FileManager.default.createDirectory(at: content.appendingPathComponent("inner"), withIntermediateDirectories: true)
+        try Data("text".utf8).write(to: content.appendingPathComponent("inner/a.txt"))
+        try Fixtures.run("/usr/bin/tar", ["--format", "iso9660", "-cf", file("disc.iso").path, "content"], in: folder)
+        _ = try await convert(file("disc.iso"), to: "zip")
+        let left = try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted()
+        XCTAssertEqual(left, ["content", "disc.iso", "disc.zip"])
+    }
 }

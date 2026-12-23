@@ -54,7 +54,7 @@
 1. WebM needs an `ffmpeg` with VP9, which the bundled copy does not have: `brew install ffmpeg`.
 2. `.ogg` files hold Vorbis if an installed `ffmpeg` has libvorbis, and Opus otherwise. Opus with more than two channels needs an `ffmpeg` with libopus (`brew install ffmpeg`).
 
-Tangerine brings its own `ffmpeg` and `cwebp` for the formats macOS cannot write or read. They run on Apple silicon; on an Intel Mac install them with `brew install ffmpeg webp`. The wheel hides formats that are not available. **Settings > Formats** and `tangerine-cli formats` list them with the reason, including a helper that does not start.
+Tangerine brings its own `ffmpeg` and `cwebp` for the formats macOS cannot write or read. They run on Apple silicon; on an Intel Mac install them with `brew install ffmpeg webp`. The wheel hides formats that are not available. **Settings > Formats & Quality** and `tangerine-cli formats` list them with the reason, including a helper that does not start.
 
 YAML with anchors, tags or several documents is refused instead of being read incompletely.
 
