@@ -12,6 +12,9 @@ public struct ConversionMatrix: Sendable {
         case "yml": return "yaml"
         case "markdown": return "md"
         case "tif": return "tiff"
+        case "aif": return "aiff"
+        case "heif": return "heic"
+        case "htm": return "html"
         default: return lower
         }
     }
@@ -38,56 +41,47 @@ public struct ConversionMatrix: Sendable {
             return ["DOCX", "JPG", "PNG", "EPUB", "TXT", "MD", "HTML", "TIFF"]
 
         case .document:
+            guard ext.isEmpty || DocumentProcessor.readableDocuments.contains(ext.lowercased()) else { return ["ZIP"] }
             // Strictly NO JPG/PNG for documents! Only genuine working targets.
             var list = ["PDF", "DOCX", "HTML", "TXT", "MD", "EPUB", "RTF"]
             list.removeAll { $0 == normExt.uppercased() }
             return list
 
         case .epub:
+            guard normExt.isEmpty || normExt == "epub" else { return ["ZIP"] }
             return ["PDF", "DOCX", "TXT", "MD", "HTML", "RTF"]
 
         case .spreadsheet:
+            if ["toml", "xml", "vcf", "ics", "har"].contains(normExt) { return ["PDF", "ZIP"] }
+            guard normExt.isEmpty || ["csv", "tsv", "json", "jsonl", "yaml"].contains(normExt) else { return ["ZIP"] }
             var list = ["CSV", "TSV", "JSON", "JSONL", "YAML", "PDF"]
             list.removeAll { $0 == normExt.uppercased() }
             return list
 
         case .presentation:
-            return ["PDF", "JPG", "PNG"]
+            // Nothing here can lay out slides, so the honest offer is to pack the file.
+            return ["ZIP"]
 
         case .subtitle:
+            guard normExt.isEmpty || ["srt", "vtt", "ass", "ssa"].contains(normExt) else { return ["ZIP"] }
             var list = ["VTT", "TXT", "SRT"]
             list.removeAll { $0 == normExt.uppercased() }
             return list
 
         case .archive:
+            guard ext.isEmpty || ArchiveProcessor.readableExtensions.contains(ext.lowercased()) else { return ["ZIP"] }
             var list = ["ZIP", "TAR", "GZIP"]
             list.removeAll { $0 == normExt.uppercased() }
             return list
 
         case .vector:
-            var list = ["PDF", "PNG", "SVG", "SVGZ", "EPS", "EMF", "DXF"]
-            list.removeAll { $0 == normExt.uppercased() }
-            return list
+            return normExt.isEmpty || normExt == "svg" ? ["PDF", "PNG"] : ["ZIP"]
 
         case .cad:
-            var list = ["PDF", "SVG", "PNG", "DXF"]
-            list.removeAll { $0 == normExt.uppercased() }
-            return list
+            return normExt.isEmpty || normExt == "dxf" ? ["PDF", "SVG", "PNG"] : ["ZIP"]
 
-        case .font:
-            var list = ["TTF", "OTF", "WOFF", "WOFF2"]
-            list.removeAll { $0 == normExt.uppercased() }
-            return list
-
-        case .model3D:
-            var list = ["PNG", "STL", "OBJ", "GLB"]
-            list.removeAll { $0 == normExt.uppercased() }
-            return list
-
-        case .geo:
-            var list = ["GEOJSON", "KML", "KMZ", "GPX", "CSV", "JSON"]
-            list.removeAll { $0 == normExt.uppercased() }
-            return list
+        case .font, .model3D, .geo:
+            return ["ZIP"]
 
         case .generic:
             return ["PDF", "ZIP", "TXT"]
@@ -95,21 +89,25 @@ public struct ConversionMatrix: Sendable {
     }
 
     public static func validTargets(for sourceExtension: String) -> [String] {
-        guard let safeSrc = try? PathGuard.sanitizeExtension(sourceExtension) else {
-            return []
-        }
+        // Folders and files without an extension can still be packed or read as text.
+        let safeSrc = sourceExtension.isEmpty ? "" : ((try? PathGuard.sanitizeExtension(sourceExtension)) ?? "")
+        if safeSrc.isEmpty { return validTargets(for: .generic) }
         let cat = FileCategory.detect(from: [URL(fileURLWithPath: "test.\(safeSrc)")])
         return validTargets(for: cat, currentExtension: safeSrc)
     }
 
     public static func isValid(from sourceExtension: String, to targetExtension: String) -> Bool {
-        guard let safeSrc = try? PathGuard.sanitizeExtension(sourceExtension),
-              let safeTarget = try? PathGuard.sanitizeExtension(targetExtension) else {
+        guard let safeTarget = try? PathGuard.sanitizeExtension(targetExtension) else {
             return false
         }
-        let targets = validTargets(for: safeSrc).map { $0.lowercased() }
+        let targets = validTargets(for: sourceExtension).map { $0.lowercased() }
         let normTarget = normalizeExtension(safeTarget)
         return targets.contains(normTarget)
+    }
+
+    public static func isKnownTarget(_ ext: String) -> Bool {
+        let name = normalizeExtension(ext).uppercased()
+        return FileCategory.allCases.contains { validTargets(for: $0).contains(name) }
     }
 
     public static func supportedDescription(for sourceExtension: String) -> String {

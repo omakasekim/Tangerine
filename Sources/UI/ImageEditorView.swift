@@ -37,6 +37,16 @@ public struct RedactionBox: Identifiable, Equatable {
     public let id = UUID()
     public var rect: CGRect
     public var isRedaction: Bool // true: black box, false: yellow highlight
+
+    /// The dragged area as fractions of the shown picture, cut off at its edges.
+    static func normalized(from start: CGPoint, to end: CGPoint, in size: CGSize) -> CGRect? {
+        guard size.width > 0, size.height > 0 else { return nil }
+        let drawn = CGRect(x: min(start.x, end.x), y: min(start.y, end.y), width: abs(end.x - start.x), height: abs(end.y - start.y))
+        let visible = drawn.intersection(CGRect(origin: .zero, size: size))
+        guard !visible.isNull, !visible.isEmpty else { return nil }
+        return CGRect(x: visible.minX / size.width, y: visible.minY / size.height,
+                      width: visible.width / size.width, height: visible.height / size.height)
+    }
 }
 
 @MainActor
@@ -71,13 +81,16 @@ public final class ImageEditorViewModel: ObservableObject {
         let img = NSImage(contentsOf: url) ?? NSImage()
         self.originalImage = img
 
-        if let rep = img.representations.first {
-            self.cropWidthPx = rep.pixelsWide > 0 ? rep.pixelsWide : Int(img.size.width)
-            self.cropHeightPx = rep.pixelsHigh > 0 ? rep.pixelsHigh : Int(img.size.height)
-        } else {
-            self.cropWidthPx = Int(img.size.width)
-            self.cropHeightPx = Int(img.size.height)
+        // Size as displayed: a rotated photo stores its width and height the other way round.
+        if let source = try? ImageProcessor.SourceImage(url: url) {
+            let properties = source.properties(at: source.mainIndex)
+            let w = properties[kCGImagePropertyPixelWidth] as? Int ?? 0, h = properties[kCGImagePropertyPixelHeight] as? Int ?? 0
+            let sideways = (properties[kCGImagePropertyOrientation] as? UInt32 ?? 1) >= 5
+            originalImagePixelWidth = sideways ? h : w
+            originalImagePixelHeight = sideways ? w : h
         }
+        cropWidthPx = originalImagePixelWidth
+        cropHeightPx = originalImagePixelHeight
     }
 
     public func applyPreset(_ preset: AspectRatioPreset) {
@@ -102,25 +115,26 @@ public final class ImageEditorViewModel: ObservableObject {
         cropOffsetYPx = (origH - cropHeightPx) / 2
     }
 
-    public var originalImagePixelWidth: Int {
-        if let rep = originalImage.representations.first, rep.pixelsWide > 0 {
-            return rep.pixelsWide
-        }
-        return Int(originalImage.size.width)
-    }
+    public private(set) var originalImagePixelWidth: Int = 0
+    public private(set) var originalImagePixelHeight: Int = 0
 
-    public var originalImagePixelHeight: Int {
-        if let rep = originalImage.representations.first, rep.pixelsHigh > 0 {
-            return rep.pixelsHigh
-        }
-        return Int(originalImage.size.height)
-    }
+    @Published public var errorMessage: String?
 
-    public func executeSave() -> URL? {
-        guard let imageSource = CGImageSourceCreateWithURL(url as CFURL, nil),
-              var cgImage = CGImageSourceCreateImageAtIndex(imageSource, 0, nil) else {
+    /// Saves the edited copy, or returns nil after setting `errorMessage`.
+    public func executeSave() async -> URL? {
+        do {
+            let suffix = currentMode == .crop ? "_cropped" : (currentMode == .annotate ? "_annotated" : (currentMode == .adjust ? "_edited" : "_with_bg"))
+            return try await ImageProcessor.saveEdited(try renderEdited(), of: url, suffix: suffix)
+        } catch {
+            errorMessage = error.localizedDescription
             return nil
         }
+    }
+
+    private func renderEdited() throws -> CGImage {
+        let source = try ImageProcessor.SourceImage(url: url)
+        // Upright, like the preview the boxes and the crop size refer to.
+        var cgImage = try source.uprightImage(at: source.mainIndex)
 
         let origW = cgImage.width
         let origH = cgImage.height
@@ -150,22 +164,15 @@ public final class ImageEditorViewModel: ObservableObject {
         let cropY = max(0, min(cropOffsetYPx, origH - cropH))
 
         let cropRect = CGRect(x: cropX, y: cropY, width: cropW, height: cropH)
-        guard let croppedCG = cgImage.cropping(to: cropRect) else { return nil }
+        guard let croppedCG = cgImage.cropping(to: cropRect) else { throw SafeOutput.failure("The image could not be cropped") }
 
         // 3. Render Annotations / Redactions / Background
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
         let finalW = currentMode == .background ? croppedCG.width + Int(bgPadding * 2) : croppedCG.width
         let finalH = currentMode == .background ? croppedCG.height + Int(bgPadding * 2) : croppedCG.height
 
-        guard let context = CGContext(
-            data: nil,
-            width: finalW,
-            height: finalH,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else { return nil }
+        guard let context = ImageProcessor.makeContext(like: croppedCG, width: finalW, height: finalH, opaque: false) else {
+            throw SafeOutput.failure("Not enough memory to edit this image")
+        }
 
         // Background fill
         if currentMode == .background {
@@ -181,10 +188,11 @@ public final class ImageEditorViewModel: ObservableObject {
         // Draw redactions
         for red in redactions {
             let rx = red.rect.origin.x * CGFloat(finalW)
-            let ry = red.rect.origin.y * CGFloat(finalH)
+            // Boxes are measured from the top like the preview, the bitmap from the bottom.
+            let ry = (1 - red.rect.origin.y - red.rect.size.height) * CGFloat(finalH)
             let rw = red.rect.size.width * CGFloat(finalW)
             let rh = red.rect.size.height * CGFloat(finalH)
-            let rRect = CGRect(x: rx, y: ry, width: rw, height: rh)
+            let rRect = CGRect(x: rx, y: ry, width: rw, height: rh).integral
 
             if red.isRedaction {
                 context.setFillColor(NSColor.black.cgColor)
@@ -195,21 +203,8 @@ public final class ImageEditorViewModel: ObservableObject {
             }
         }
 
-        guard let finalCG = context.makeImage() else { return nil }
-
-        // Output URL
-        let ext = url.pathExtension.lowercased()
-        let suffix = currentMode == .crop ? "cropped" : (currentMode == .annotate ? "annotated" : (currentMode == .adjust ? "edited" : "with_bg"))
-        let outURL = ImageProcessor.destinationURL(for: url, newExtension: "\(suffix).\(ext)")
-
-        guard let dest = CGImageDestinationCreateWithURL(outURL as CFURL, (ext == "png" ? UTType.png.identifier : UTType.jpeg.identifier) as CFString, 1, nil) else {
-            return nil
-        }
-        CGImageDestinationAddImage(dest, finalCG, nil)
-        if CGImageDestinationFinalize(dest) {
-            return outURL
-        }
-        return nil
+        guard let finalCG = context.makeImage() else { throw SafeOutput.failure("The image could not be drawn") }
+        return finalCG
     }
 }
 
@@ -264,10 +259,10 @@ public struct ImageEditorView: View {
                 Image(nsImage: vm.originalImage)
                     .resizable()
                     .aspectRatio(contentMode: .fit)
-                    .padding(24)
                     .overlay(
                         editorOverlays
                     )
+                    .padding(24)
             }
             .frame(minHeight: 380)
 
@@ -288,14 +283,22 @@ public struct ImageEditorView: View {
 
                 Spacer()
 
+                if let message = vm.errorMessage {
+                    Text("Not saved: \(message)")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color.red)
+                }
+
                 // Actions
                 HStack(spacing: 12) {
                     Button("Cancel", action: onCancel)
                         .keyboardShortcut(.cancelAction)
 
                     Button("Apply & Save") {
-                        if let output = vm.executeSave() {
-                            onSave(output)
+                        Task {
+                            if let output = await vm.executeSave() {
+                                onSave(output)
+                            }
                         }
                     }
                     .buttonStyle(.borderedProminent)
@@ -317,7 +320,6 @@ public struct ImageEditorView: View {
             Rectangle()
                 .strokeBorder(Color.orange, lineWidth: 2)
                 .background(Color.orange.opacity(0.08))
-                .padding(24)
         } else if vm.currentMode == .annotate {
             // Render active redactions
             GeometryReader { geo in
@@ -333,24 +335,17 @@ public struct ImageEditorView: View {
                             y: (box.rect.origin.y + box.rect.size.height / 2) * geo.size.height
                         )
                 }
+                Color.clear
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 10)
+                            .onEnded { value in
+                                if let rect = RedactionBox.normalized(from: value.startLocation, to: value.location, in: geo.size) {
+                                    vm.redactions.append(RedactionBox(rect: rect, isRedaction: vm.currentToolIsRedact))
+                                }
+                            }
+                    )
             }
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 10)
-                    .onEnded { value in
-                        // Add redaction/highlight box
-                        let box = RedactionBox(
-                            rect: CGRect(
-                                x: min(value.startLocation.x, value.location.x) / 400.0,
-                                y: min(value.startLocation.y, value.location.y) / 300.0,
-                                width: abs(value.translation.width) / 400.0,
-                                height: abs(value.translation.height) / 300.0
-                            ),
-                            isRedaction: vm.currentToolIsRedact
-                        )
-                        vm.redactions.append(box)
-                    }
-            )
         }
     }
 

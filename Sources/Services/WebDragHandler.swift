@@ -21,8 +21,8 @@ public struct WebDragHandler: Sendable {
         for (pbType, ext) in imageTypes {
             if let data = pasteboard.data(forType: NSPasteboard.PasteboardType(pbType)), !data.isEmpty {
                 let filename = "Browser_Image_\(Int(Date().timeIntervalSince1970)).\(ext)"
-                let targetURL = downloadsDir.appendingPathComponent(filename)
-                if (try? data.write(to: targetURL)) != nil {
+                let targetURL = unused(downloadsDir.appendingPathComponent(filename))
+                if (try? data.write(to: targetURL, options: .withoutOverwriting)) != nil {
                     resultURLs.append(targetURL)
                     return resultURLs
                 }
@@ -37,9 +37,9 @@ public struct WebDragHandler: Sendable {
                     let rawExt = url.pathExtension
                     let safeExt = (try? PathGuard.sanitizeExtension(rawExt)) ?? "jpg"
                     let filename = "Web_Download_\(Int(Date().timeIntervalSince1970)).\(safeExt)"
-                    let targetURL = downloadsDir.appendingPathComponent(filename)
+                    let targetURL = unused(downloadsDir.appendingPathComponent(filename))
                     if let data = try? Data(contentsOf: url) {
-                        if (try? data.write(to: targetURL)) != nil {
+                        if (try? data.write(to: targetURL, options: .withoutOverwriting)) != nil {
                             resultURLs.append(targetURL)
                         }
                     }
@@ -48,5 +48,16 @@ public struct WebDragHandler: Sendable {
         }
 
         return resultURLs
+    }
+
+    /// Two drops within one second get the same time stamp.
+    static func unused(_ url: URL) -> URL {
+        var candidate = url
+        var counter = 1
+        while SafeOutput.itemExists(candidate) {
+            candidate = SafeOutput.numbered(url, counter)
+            counter += 1
+        }
+        return candidate
     }
 }

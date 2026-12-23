@@ -35,7 +35,9 @@ public final class ProgressHUDManager: ObservableObject {
     }
 
     public func finishJob(outputURLs: [URL]) {
-        guard let current = currentJob else { return }
+        // The editor windows finish without having started a job.
+        let current = currentJob ?? JobProgress(title: "", detail: "")
+        showHUD()
         currentJob = JobProgress(id: current.id, title: "Done!", detail: "\(outputURLs.count) item(s) ready", outputURLs: outputURLs, isComplete: true)
         SoundManager.shared.playSuccess()
 
@@ -53,7 +55,8 @@ public final class ProgressHUDManager: ObservableObject {
     }
 
     public func failJob(error: String) {
-        guard let current = currentJob else { return }
+        let current = currentJob ?? JobProgress(title: "", detail: "")
+        showHUD()
         currentJob = JobProgress(id: current.id, title: "Failed", detail: error, isComplete: true, error: error)
     }
 

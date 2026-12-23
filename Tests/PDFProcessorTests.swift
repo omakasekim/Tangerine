@@ -49,8 +49,9 @@ final class PDFProcessorTests: XCTestCase {
             XCTAssertEqual(url.pathExtension.lowercased(), "png")
             let img = NSImage(contentsOf: url)
             XCTAssertNotNil(img)
-            // 300 / 72 * 300 pt ≈ 1250 px
-            XCTAssertGreaterThan(img?.size.width ?? 0, 800)
+            // 300 / 72 * 300 pt = 1250 px, shown at the size of the page
+            XCTAssertEqual(img?.representations.first?.pixelsWide, 1250)
+            XCTAssertEqual(img?.size.width ?? 0, 300, accuracy: 0.5)
         }
     }
 

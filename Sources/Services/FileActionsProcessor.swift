@@ -46,17 +46,12 @@ public struct FileActionsProcessor: Sendable {
             openPanel.message = "Choose destination directory for \(urls.count) item(s):"
 
             if openPanel.runModal() == .OK, let destDir = openPanel.url {
-                var moved: [URL] = []
-                for url in urls {
-                    let destURL = destDir.appendingPathComponent(url.lastPathComponent)
-                    do {
-                        try FileManager.default.moveItem(at: url, to: destURL)
-                        moved.append(destURL)
-                    } catch {
-                        print("Failed to move \(url): \(error)")
-                    }
+                let result = moveFiles(urls, to: destDir)
+                if result.failures.isEmpty {
+                    ProgressHUDManager.shared.finishJob(outputURLs: result.moved)
+                } else {
+                    ProgressHUDManager.shared.failJob(error: "\(result.failures.count) of \(urls.count) not moved: \(result.failures[0])")
                 }
-                ProgressHUDManager.shared.finishJob(outputURLs: moved)
             }
 
         case .copyPath:
@@ -88,5 +83,24 @@ public struct FileActionsProcessor: Sendable {
                 ProgressHUDManager.shared.failJob(error: "Could not open Terminal: \(error.localizedDescription)")
             }
         }
+    }
+
+    /// Moves files without ever replacing one that is already in the folder.
+    static func moveFiles(_ urls: [URL], to folder: URL) -> (moved: [URL], failures: [String]) {
+        var moved: [URL] = []
+        var failures: [String] = []
+        for url in urls {
+            let target = folder.appendingPathComponent(url.lastPathComponent)
+            do {
+                if SafeOutput.itemExists(target) {
+                    throw SafeOutput.failure("\(url.lastPathComponent) already exists there")
+                }
+                try FileManager.default.moveItem(at: url, to: target)
+                moved.append(target)
+            } catch {
+                failures.append(error.localizedDescription)
+            }
+        }
+        return (moved, failures)
     }
 }

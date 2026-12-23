@@ -7,14 +7,21 @@ public struct HeadlessConversionOptions: Sendable {
     public var outputDirectory: URL?
     public var overwrite: Bool
     public var stripMetadata: Bool
+    /// Part of a recording kept by the trim tool, in seconds.
+    public var trimStart: Double
+    public var trimEnd: Double
 
     public init(
         quality: Double = 0.88,
         dpi: Double = 300.0,
         outputDirectory: URL? = nil,
         overwrite: Bool = false,
-        stripMetadata: Bool = false
+        stripMetadata: Bool = false,
+        trimStart: Double = 0,
+        trimEnd: Double = 10
     ) {
+        self.trimStart = trimStart
+        self.trimEnd = trimEnd
         self.quality = max(0.05, min(1.0, quality))
         self.dpi = max(72.0, min(600.0, dpi))
         self.outputDirectory = outputDirectory
@@ -94,6 +101,7 @@ public struct ConversionEngine: Sendable {
     ) async -> ConversionBatchReport {
         let batchStart = CFAbsoluteTimeGetCurrent()
         var results: [ConversionFileResult] = []
+        var produced: [URL] = []
         let normTarget = ConversionMatrix.normalizeExtension(targetExt)
 
         for url in urls {
@@ -138,10 +146,21 @@ public struct ConversionEngine: Sendable {
             }
 
             do {
-                let outputs: [URL]
+                let outputs = try await SafeOutput.$protectedFiles.withValue(urls + produced) { () -> [URL] in
+                var isDirectory: ObjCBool = false
+                _ = FileManager.default.fileExists(atPath: stdURL.path, isDirectory: &isDirectory)
+                let isFolder = isDirectory.boolValue && srcExt != "rtfd"
+                if isFolder || normTarget == "zip" || cat == .archive {
+                    return try await ArchiveProcessor.convert(
+                        urls: [stdURL],
+                        toExtension: targetExt,
+                        outputDirectory: options.outputDirectory,
+                        overwrite: options.overwrite
+                    )
+                }
                 switch cat {
                 case .image:
-                    outputs = try await ImageProcessor.convert(
+                    return try await ImageProcessor.convert(
                         urls: [stdURL],
                         toExtension: targetExt,
                         quality: options.quality,
@@ -150,37 +169,31 @@ public struct ConversionEngine: Sendable {
                         stripMetadata: options.stripMetadata
                     )
                 case .video, .audio:
-                    outputs = try await MediaProcessor.convert(urls: [stdURL], toExtension: targetExt)
+                    return try await MediaProcessor.convert(
+                        urls: [stdURL],
+                        toExtension: targetExt,
+                        outputDirectory: options.outputDirectory,
+                        overwrite: options.overwrite,
+                        stripMetadata: options.stripMetadata
+                    )
                 case .pdf:
-                    outputs = try await PDFProcessor.convert(
+                    return try await PDFProcessor.convert(
                         urls: [stdURL],
                         toExtension: targetExt,
                         dpi: options.dpi,
                         outputDirectory: options.outputDirectory,
                         overwrite: options.overwrite
                     )
-                case .document, .subtitle, .presentation, .spreadsheet, .epub, .cad:
-                    outputs = try await DocumentProcessor.convert(
-                        urls: [stdURL],
-                        toExtension: targetExt,
-                        outputDirectory: options.outputDirectory,
-                        overwrite: options.overwrite
-                    )
-                case .archive:
-                    outputs = try await ArchiveProcessor.convert(
-                        urls: [stdURL],
-                        toExtension: targetExt,
-                        outputDirectory: options.outputDirectory,
-                        overwrite: options.overwrite
-                    )
                 default:
-                    outputs = try await DocumentProcessor.convert(
+                    return try await DocumentProcessor.convert(
                         urls: [stdURL],
                         toExtension: targetExt,
                         outputDirectory: options.outputDirectory,
                         overwrite: options.overwrite
                     )
                 }
+                }
+                produced += outputs
 
                 let elapsed = (CFAbsoluteTimeGetCurrent() - itemStart) * 1000.0
                 let outBytes = outputs.reduce(Int64(0)) { $0 + fileByteSize(at: $1) }
@@ -315,6 +328,7 @@ public struct ConversionEngine: Sendable {
         }
 
         var results: [ConversionFileResult] = []
+        var produced: [URL] = []
         for url in urls {
             let itemStart = CFAbsoluteTimeGetCurrent()
             let stdURL = url.standardizedFileURL
@@ -338,27 +352,27 @@ public struct ConversionEngine: Sendable {
             }
 
             do {
-                let outputs: [URL]
+                let outputs = try await SafeOutput.$protectedFiles.withValue(urls + produced) { () -> [URL] in
                 switch lowerTool {
                 case "compress":
                     switch cat {
                     case .image:
-                        outputs = try await ImageProcessor.compress(
+                        return try await ImageProcessor.compress(
                             urls: [stdURL],
                             quality: options.quality,
                             outputDirectory: options.outputDirectory,
                             overwrite: options.overwrite
                         )
                     case .video:
-                        outputs = try await MediaProcessor.compress(urls: [stdURL])
+                        return try await MediaProcessor.compress(urls: [stdURL], outputDirectory: options.outputDirectory, overwrite: options.overwrite)
                     case .pdf:
-                        outputs = try await PDFProcessor.compress(
+                        return try await PDFProcessor.compress(
                             urls: [stdURL],
                             outputDirectory: options.outputDirectory,
                             overwrite: options.overwrite
                         )
                     default:
-                        outputs = try await ArchiveProcessor.convert(
+                        return try await ArchiveProcessor.convert(
                             urls: [stdURL],
                             toExtension: "zip",
                             outputDirectory: options.outputDirectory,
@@ -367,21 +381,21 @@ public struct ConversionEngine: Sendable {
                     }
 
                 case "strip-metadata", "nometa", "metadata-strip":
-                    outputs = try await ImageProcessor.stripMetadata(
+                    return try await MetadataReader.stripAll(
                         urls: [stdURL],
                         outputDirectory: options.outputDirectory,
                         overwrite: options.overwrite
                     )
 
                 case "crop-square", "crop":
-                    outputs = try await ImageProcessor.cropSquare(
+                    return try await ImageProcessor.cropSquare(
                         urls: [stdURL],
                         outputDirectory: options.outputDirectory,
                         overwrite: options.overwrite
                     )
 
                 case "add-bg", "addbg":
-                    outputs = try await ImageProcessor.addBackground(
+                    return try await ImageProcessor.addBackground(
                         urls: [stdURL],
                         outputDirectory: options.outputDirectory,
                         overwrite: options.overwrite
@@ -389,7 +403,7 @@ public struct ConversionEngine: Sendable {
 
                 case "split":
                     if cat == .pdf {
-                        outputs = try await PDFProcessor.split(
+                        return try await PDFProcessor.split(
                             urls: [stdURL],
                             outputDirectory: options.outputDirectory,
                             overwrite: options.overwrite
@@ -399,24 +413,32 @@ public struct ConversionEngine: Sendable {
                     }
 
                 case "extract":
-                    outputs = try await ArchiveProcessor.extract(
+                    return try await ArchiveProcessor.extract(
                         urls: [stdURL],
                         outputDirectory: options.outputDirectory,
                         overwrite: options.overwrite
                     )
 
                 case "mute":
-                    outputs = try await MediaProcessor.mute(urls: [stdURL])
+                    return try await MediaProcessor.mute(urls: [stdURL], outputDirectory: options.outputDirectory, overwrite: options.overwrite)
 
                 case "snapshot":
-                    outputs = try await MediaProcessor.snapshot(urls: [stdURL])
+                    return try await MediaProcessor.snapshot(urls: [stdURL], outputDirectory: options.outputDirectory, overwrite: options.overwrite)
 
                 case "trim":
-                    outputs = try await MediaProcessor.trim(urls: [stdURL], startTime: 0, endTime: 10)
+                    return try await MediaProcessor.trim(
+                        urls: [stdURL],
+                        startTime: options.trimStart,
+                        endTime: options.trimEnd,
+                        outputDirectory: options.outputDirectory,
+                        overwrite: options.overwrite
+                    )
 
                 default:
                     throw NSError(domain: "Tangerine.Tool", code: 31, userInfo: [NSLocalizedDescriptionKey: "Unsupported headless tool: \(toolName)"])
                 }
+                }
+                produced += outputs
 
                 let elapsed = (CFAbsoluteTimeGetCurrent() - itemStart) * 1000.0
                 let outBytes = outputs.reduce(Int64(0)) { $0 + fileByteSize(at: $1) }
@@ -496,83 +518,12 @@ public struct ConversionEngine: Sendable {
 
         switch slice.actionKind {
         case .convert(let targetExt):
-            for url in urls {
-                let srcExt = url.pathExtension.lowercased()
-                if !ConversionMatrix.isValid(from: srcExt, to: targetExt) {
-                    let errorMsg = "Cannot convert .\(srcExt) to .\(targetExt.lowercased()). \(ConversionMatrix.supportedDescription(for: srcExt))"
-                    await MainActor.run {
-                        ProgressHUDManager.shared.failJob(error: errorMsg)
-                    }
-                    return
-                }
-            }
-
-            await MainActor.run {
-                ProgressHUDManager.shared.startJob(
-                    title: "Converting...",
-                    detail: "\(urls.count) file(s) to \(targetExt.uppercased())"
+            await runWithHUD(title: "Converting...", detail: "\(urls.count) file(s) to \(targetExt.uppercased())", urls: urls, format: targetExt) {
+                await runHeadlessConvert(
+                    urls: urls,
+                    toExtension: targetExt,
+                    options: HeadlessConversionOptions(quality: quality, dpi: dpi, outputDirectory: configuredOutputDir)
                 )
-            }
-
-            do {
-                let outputs: [URL]
-                switch category {
-                case .image:
-                    outputs = try await ImageProcessor.convert(
-                        urls: urls,
-                        toExtension: targetExt,
-                        quality: quality,
-                        outputDirectory: configuredOutputDir
-                    )
-                case .video, .audio:
-                    outputs = try await MediaProcessor.convert(urls: urls, toExtension: targetExt)
-                case .pdf:
-                    outputs = try await PDFProcessor.convert(
-                        urls: urls,
-                        toExtension: targetExt,
-                        dpi: dpi,
-                        outputDirectory: configuredOutputDir
-                    )
-                case .document, .subtitle, .presentation, .spreadsheet, .epub, .cad:
-                    outputs = try await DocumentProcessor.convert(
-                        urls: urls,
-                        toExtension: targetExt,
-                        outputDirectory: configuredOutputDir
-                    )
-                case .archive:
-                    outputs = try await ArchiveProcessor.convert(
-                        urls: urls,
-                        toExtension: targetExt,
-                        outputDirectory: configuredOutputDir
-                    )
-                default:
-                    outputs = try await DocumentProcessor.convert(
-                        urls: urls,
-                        toExtension: targetExt,
-                        outputDirectory: configuredOutputDir
-                    )
-                }
-
-                await MainActor.run {
-                    ProgressHUDManager.shared.finishJob(outputURLs: outputs)
-                    ConversionHistoryManager.shared.record(
-                        sources: urls,
-                        outputs: outputs,
-                        format: targetExt,
-                        success: true
-                    )
-                }
-            } catch {
-                await MainActor.run {
-                    ProgressHUDManager.shared.failJob(error: error.localizedDescription)
-                    ConversionHistoryManager.shared.record(
-                        sources: urls,
-                        outputs: [],
-                        format: targetExt,
-                        success: false,
-                        error: error.localizedDescription
-                    )
-                }
             }
 
         case .tool(let toolName):
@@ -619,78 +570,12 @@ public struct ConversionEngine: Sendable {
                 break
             }
 
-            await MainActor.run {
-                ProgressHUDManager.shared.startJob(
-                    title: "\(slice.title)...",
-                    detail: "Processing \(urls.count) file(s)"
+            await runWithHUD(title: "\(slice.title)...", detail: slice.subtitle ?? "Processing \(urls.count) file(s)", urls: urls, format: toolName) {
+                await runHeadlessTool(
+                    toolName: toolName,
+                    urls: urls,
+                    options: HeadlessConversionOptions(quality: 0.65, dpi: dpi, outputDirectory: configuredOutputDir)
                 )
-            }
-
-            do {
-                let outputs: [URL]
-                switch toolName.lowercased() {
-                case "compress":
-                    switch category {
-                    case .image:
-                        outputs = try await ImageProcessor.compress(urls: urls, outputDirectory: configuredOutputDir)
-                    case .video:
-                        outputs = try await MediaProcessor.compress(urls: urls)
-                    case .pdf:
-                        outputs = try await PDFProcessor.compress(urls: urls, outputDirectory: configuredOutputDir)
-                    default:
-                        outputs = try await ArchiveProcessor.convert(urls: urls, toExtension: "zip", outputDirectory: configuredOutputDir)
-                    }
-
-                case "mute":
-                    outputs = try await MediaProcessor.mute(urls: urls)
-
-                case "snapshot":
-                    outputs = try await MediaProcessor.snapshot(urls: urls)
-
-                case "split":
-                    if category == .pdf {
-                        outputs = try await PDFProcessor.split(urls: urls, outputDirectory: configuredOutputDir)
-                    } else {
-                        outputs = []
-                    }
-
-                case "merge":
-                    if category == .pdf || category == .image {
-                        outputs = try await PDFProcessor.merge(urls: urls, outputDirectory: configuredOutputDir)
-                    } else {
-                        outputs = []
-                    }
-
-                case "trim":
-                    outputs = try await MediaProcessor.trim(urls: urls, startTime: 0, endTime: 10)
-
-                case "extract":
-                    outputs = try await ArchiveProcessor.extract(urls: urls, outputDirectory: configuredOutputDir)
-
-                default:
-                    outputs = []
-                }
-
-                await MainActor.run {
-                    ProgressHUDManager.shared.finishJob(outputURLs: outputs)
-                    ConversionHistoryManager.shared.record(
-                        sources: urls,
-                        outputs: outputs,
-                        format: toolName,
-                        success: true
-                    )
-                }
-            } catch {
-                await MainActor.run {
-                    ProgressHUDManager.shared.failJob(error: error.localizedDescription)
-                    ConversionHistoryManager.shared.record(
-                        sources: urls,
-                        outputs: [],
-                        format: toolName,
-                        success: false,
-                        error: error.localizedDescription
-                    )
-                }
             }
 
         case .fileAction(let actionType):
@@ -698,5 +583,36 @@ public struct ConversionEngine: Sendable {
                 FileActionsProcessor.handle(action: actionType, urls: urls)
             }
         }
+    }
+
+    /// Runs a batch and reports what really happened: files that failed are named, and only
+    /// existing outputs reach the history and its Undo.
+    private static func runWithHUD(
+        title: String,
+        detail: String,
+        urls: [URL],
+        format: String,
+        _ work: () async -> ConversionBatchReport
+    ) async {
+        await MainActor.run { ProgressHUDManager.shared.startJob(title: title, detail: detail) }
+        let report = await work()
+        await MainActor.run {
+            let outputs = report.results.flatMap(\.outputs).map { URL(fileURLWithPath: $0) }
+            let summary = failureSummary(report)
+            if let summary {
+                ProgressHUDManager.shared.failJob(error: summary)
+            } else {
+                ProgressHUDManager.shared.finishJob(outputURLs: outputs)
+            }
+            ConversionHistoryManager.shared.record(sources: urls, outputs: outputs, format: format, success: summary == nil, error: summary)
+        }
+    }
+
+    /// nil when every file succeeded.
+    static func failureSummary(_ report: ConversionBatchReport) -> String? {
+        guard let first = report.results.first(where: { !$0.success }) else { return nil }
+        let reason = first.error ?? "Unknown error"
+        guard report.results.count > 1 else { return reason }
+        return "\(report.failedCount) of \(report.results.count) failed. \(URL(fileURLWithPath: first.source).lastPathComponent): \(reason)"
     }
 }

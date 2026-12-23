@@ -86,7 +86,10 @@ func printHelp() {
       --overwrite                        Overwrite existing destination files
       --strip-metadata                   Strip EXIF/GPS/XMP metadata during image conversion
       --move-originals                   Move source files to Trash after watch conversion
+      --start <seconds>                  Start of the part kept by the trim tool (default: 0)
+      --end <seconds>                    End of the part kept by the trim tool (default: 10)
       --json                             Emit machine-readable JSON output
+      --                                 Treat everything after it as file names
 
     EXAMPLES:
       tangerine-cli convert photo.heic --to jpg --quality 85 --strip-metadata
@@ -130,61 +133,56 @@ func runFormats(jsonMode: Bool) {
 struct ParsedCLIOptions {
     var targetFormat: String?
     var filePaths: [String] = []
-    var quality: Double = 0.88
-    var dpi: Double = 300.0
-    var outputDirectory: URL? = nil
-    var overwrite: Bool = false
-    var stripMetadata: Bool = false
+    var engine = HeadlessConversionOptions()
+    var moveOriginals: Bool = false
     var jsonMode: Bool = false
 }
 
+func usageError(_ message: String) -> Never {
+    fputs("Error: \(message)\n", stderr)
+    exit(1)
+}
+
+/// Unknown options and unusable values stop the command: ignoring them would convert files with
+/// settings nobody asked for, or skip a file whose name starts with a dash without a word.
 func parseCommonOptions(args: [String], startIndex: Int) -> ParsedCLIOptions {
     var opts = ParsedCLIOptions()
     var i = startIndex
+    var onlyFiles = false
+
+    func value(_ option: String) -> String {
+        i += 1
+        guard i < args.count else { usageError("\(option) needs a value") }
+        return args[i]
+    }
+    func number(_ option: String, _ range: ClosedRange<Double>) -> Double {
+        let text = value(option)
+        guard let parsed = Double(text), range.contains(parsed) else {
+            usageError("\(option) must be a number from \(Int(range.lowerBound)) to \(Int(range.upperBound)), not '\(text)'")
+        }
+        return parsed
+    }
+
     while i < args.count {
         let arg = args[i]
-        if arg == "--to", i + 1 < args.count {
-            opts.targetFormat = args[i + 1].lowercased()
-            i += 2
-            continue
-        }
-        if arg == "--quality", i + 1 < args.count {
-            if let q = Double(args[i + 1]) {
-                opts.quality = max(0.05, min(1.0, q / 100.0))
-            }
-            i += 2
-            continue
-        }
-        if arg == "--dpi", i + 1 < args.count {
-            if let d = Double(args[i + 1]) {
-                opts.dpi = max(72.0, min(600.0, d))
-            }
-            i += 2
-            continue
-        }
-        if (arg == "-o" || arg == "--output"), i + 1 < args.count {
-            let expanded = (args[i + 1] as NSString).expandingTildeInPath
-            opts.outputDirectory = URL(fileURLWithPath: expanded)
-            i += 2
-            continue
-        }
-        if arg == "--overwrite" {
-            opts.overwrite = true
-            i += 1
-            continue
-        }
-        if arg == "--strip-metadata" {
-            opts.stripMetadata = true
-            i += 1
-            continue
-        }
-        if arg == "--json" {
-            opts.jsonMode = true
-            i += 1
-            continue
-        }
-        if !arg.hasPrefix("-") {
+        if onlyFiles || !arg.hasPrefix("-") || arg == "-" {
             opts.filePaths.append(arg)
+        } else {
+            switch arg {
+            case "--": onlyFiles = true
+            case "--to": opts.targetFormat = value(arg).lowercased()
+            case "--quality": opts.engine.quality = max(0.05, number(arg, 1...100) / 100.0)
+            case "--dpi": opts.engine.dpi = number(arg, 72...600)
+            case "--start": opts.engine.trimStart = number(arg, 0...1_000_000)
+            case "--end": opts.engine.trimEnd = number(arg, 0...1_000_000)
+            case "-o", "--output":
+                opts.engine.outputDirectory = URL(fileURLWithPath: (value(arg) as NSString).expandingTildeInPath)
+            case "--overwrite": opts.engine.overwrite = true
+            case "--strip-metadata": opts.engine.stripMetadata = true
+            case "--move-originals": opts.moveOriginals = true
+            case "--json": opts.jsonMode = true
+            default: usageError("Unknown option '\(arg)'. Put -- before file names that start with a dash.")
+            }
         }
         i += 1
     }
@@ -206,28 +204,15 @@ func runConvert(args: [String]) async {
     }
 
     let urls = opts.filePaths.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
-    let engineOptions = HeadlessConversionOptions(
-        quality: opts.quality,
-        dpi: opts.dpi,
-        outputDirectory: opts.outputDirectory,
-        overwrite: opts.overwrite,
-        stripMetadata: opts.stripMetadata
-    )
 
     if !opts.jsonMode {
-        SettingsStore.shared.jpegQuality = opts.quality
-        SettingsStore.shared.pdfDPI = opts.dpi
-        if let outDir = opts.outputDirectory {
-            SettingsStore.shared.customOutputDirectory = outDir.path
-            SettingsStore.shared.saveBesideOriginal = false
-        }
         print("Converting \(urls.count) file(s) to \(targetExt.uppercased())...")
     }
 
     let report = await ConversionEngine.runHeadlessConvert(
         urls: urls,
         toExtension: targetExt,
-        options: engineOptions
+        options: opts.engine
     )
 
     if opts.jsonMode {
@@ -263,13 +248,6 @@ func runTool(args: [String]) async {
     }
 
     let urls = opts.filePaths.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
-    let engineOptions = HeadlessConversionOptions(
-        quality: opts.quality,
-        dpi: opts.dpi,
-        outputDirectory: opts.outputDirectory,
-        overwrite: opts.overwrite,
-        stripMetadata: opts.stripMetadata
-    )
 
     if !opts.jsonMode {
         print("Running tool '\(toolName)' on \(urls.count) file(s)...")
@@ -278,7 +256,7 @@ func runTool(args: [String]) async {
     let report = await ConversionEngine.runHeadlessTool(
         toolName: toolName,
         urls: urls,
-        options: engineOptions
+        options: opts.engine
     )
 
     if opts.jsonMode {
@@ -421,50 +399,36 @@ func runValidate(args: [String]) {
 
 @MainActor
 func runWatch(args: [String]) {
-    guard let toIndex = args.firstIndex(of: "--to"), toIndex + 1 < args.count else {
-        fputs("Error: Missing target format. Usage: tangerine-cli watch <folder> --to <format>\n", stderr)
-        exit(1)
+    let opts = parseCommonOptions(args: args, startIndex: 1)
+    guard let target = opts.targetFormat, !target.isEmpty else {
+        usageError("Missing target format. Usage: tangerine-cli watch <folder> --to <format>")
+    }
+    guard opts.filePaths.count == 1 else {
+        usageError("Name exactly one folder to watch.")
+    }
+    let folderURL = URL(fileURLWithPath: (opts.filePaths[0] as NSString).expandingTildeInPath).standardizedFileURL
+    var isDirectory: ObjCBool = false
+    guard FileManager.default.fileExists(atPath: folderURL.path, isDirectory: &isDirectory), isDirectory.boolValue else {
+        usageError("Folder not found: \(folderURL.path)")
+    }
+    guard ConversionMatrix.isKnownTarget(target) else {
+        usageError("'\(target)' is not a format Tangerine can create.")
     }
 
-    let targetFormat = args[toIndex + 1].uppercased()
-    let moveOriginals = args.contains("--move-originals")
-
-    var folderPath: String? = nil
-    var i = 1
-    while i < args.count {
-        let arg = args[i]
-        if arg == "--to" {
-            i += 2
-            continue
-        }
-        if arg == "--move-originals" {
-            i += 1
-            continue
-        }
-        if !arg.hasPrefix("-") {
-            folderPath = arg
-            break
-        }
-        i += 1
-    }
-
-    guard let folderPath = folderPath else {
-        fputs("Error: Missing folder path.\n", stderr)
-        exit(1)
-    }
-
-    let folderURL = URL(fileURLWithPath: (folderPath as NSString).expandingTildeInPath)
-    guard FileManager.default.fileExists(atPath: folderURL.path) else {
-        fputs("Error: Folder not found: \(folderURL.path)\n", stderr)
-        exit(1)
-    }
-
-    print("Watching folder: \(folderURL.path) -> \(targetFormat) (Move originals: \(moveOriginals))")
-    FolderWatcherService.shared.addRule(folderURL: folderURL, targetFormat: targetFormat, moveOriginals: moveOriginals)
-    FolderWatcherService.shared.start()
-
+    print("Watching folder: \(folderURL.path) -> \(target.uppercased()) (Move originals: \(opts.moveOriginals))")
     print("Press Ctrl+C to stop watching.")
-    RunLoop.main.run()
+    fflush(stdout)
+    let rule = WatchRule(folderPath: folderURL.path, targetFormat: target, moveOriginals: opts.moveOriginals)
+    FolderWatcherService.shared.start(rule: rule, options: opts.engine) { result in
+        if opts.jsonMode {
+            emitJSON(result)
+        } else if result.success {
+            print("  [OK] \(result.source) -> \(result.outputs.joined(separator: ", "))")
+        } else {
+            fputs("  [FAIL] \(result.source): \(result.error ?? "Unknown error")\n", stderr)
+        }
+        fflush(stdout)
+    }
 }
 
 @MainActor
@@ -488,6 +452,8 @@ func main() async {
         runValidate(args: args)
     case "watch":
         runWatch(args: args)
+        // The app's own run loop keeps the timer going until Ctrl+C.
+        while true { try? await Task.sleep(nanoseconds: 3_600_000_000_000) }
     case "formats":
         runFormats(jsonMode: jsonMode)
     case "version", "-v", "--version":

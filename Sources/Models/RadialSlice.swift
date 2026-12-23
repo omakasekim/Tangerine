@@ -51,6 +51,15 @@ public extension RadialSlice {
         }
     }
 
+    /// Leaves out formats whose encoder is missing on this Mac.
+    static func available(_ slices: [RadialSlice]) -> [RadialSlice] {
+        slices.filter { slice in
+            guard case .convert(let target) = slice.actionKind else { return true }
+            if target == "webp" { return ImageProcessor.canWriteWebP }
+            return !MediaProcessor.ffmpegOnlyTargets.contains(target) || ToolRunner.ffmpeg != nil
+        }
+    }
+
     private static func convertSlices(for category: FileCategory, excluding ext: String) -> [RadialSlice] {
         let formats = ConversionMatrix.validTargets(for: category, currentExtension: ext)
 
@@ -83,23 +92,15 @@ public extension RadialSlice {
                 RadialSlice(id: "tool_compress", title: "COMPRESS", iconName: "arrow.down.right.and.arrow.up.left", actionKind: .tool(toolName: "compress")),
                 RadialSlice(id: "tool_metadata", title: "METADATA", iconName: "info.circle", actionKind: .tool(toolName: "metadata")),
                 RadialSlice(id: "tool_mute", title: "MUTE", iconName: "speaker.slash", actionKind: .tool(toolName: "mute")),
-                RadialSlice(id: "tool_trim", title: "TRIM", iconName: "scissors", actionKind: .tool(toolName: "trim")),
-                RadialSlice(id: "tool_crop", title: "CROP", iconName: "crop", actionKind: .tool(toolName: "crop")),
-                RadialSlice(id: "tool_speed", title: "SPEED", iconName: "gauge.with.needle", actionKind: .tool(toolName: "speed")),
-                RadialSlice(id: "tool_snapshot", title: "SNAPSHOT", iconName: "camera", actionKind: .tool(toolName: "snapshot")),
-                RadialSlice(id: "tool_split", title: "SPLIT", iconName: "film", actionKind: .tool(toolName: "split")),
-                RadialSlice(id: "tool_redact", title: "REDACT", iconName: "eye.slash", actionKind: .tool(toolName: "redact"))
+                RadialSlice(id: "tool_trim", title: "TRIM", subtitle: "Keep the first 10 seconds", iconName: "scissors", actionKind: .tool(toolName: "trim")),
+                RadialSlice(id: "tool_snapshot", title: "SNAPSHOT", iconName: "camera", actionKind: .tool(toolName: "snapshot"))
             ]
 
         case .audio:
             return [
                 RadialSlice(id: "tool_compress", title: "COMPRESS", iconName: "arrow.down.right.and.arrow.up.left", actionKind: .tool(toolName: "compress")),
                 RadialSlice(id: "tool_metadata", title: "METADATA", iconName: "info.circle", actionKind: .tool(toolName: "metadata")),
-                RadialSlice(id: "tool_normalize", title: "NORMALIZE", iconName: "waveform", actionKind: .tool(toolName: "normalize")),
-                RadialSlice(id: "tool_visualize", title: "VISUALIZE", iconName: "chart.bar.xaxis", actionKind: .tool(toolName: "visualize")),
-                RadialSlice(id: "tool_trim", title: "TRIM", iconName: "scissors", actionKind: .tool(toolName: "trim")),
-                RadialSlice(id: "tool_channels", title: "CHANNELS", iconName: "slider.vertical.3", actionKind: .tool(toolName: "channels")),
-                RadialSlice(id: "tool_bleep", title: "BLEEP", iconName: "waveform.path.ecg", actionKind: .tool(toolName: "bleep"))
+                RadialSlice(id: "tool_trim", title: "TRIM", subtitle: "Keep the first 10 seconds", iconName: "scissors", actionKind: .tool(toolName: "trim"))
             ]
 
         case .pdf:
@@ -107,8 +108,7 @@ public extension RadialSlice {
                 RadialSlice(id: "tool_compress", title: "COMPRESS", iconName: "arrow.down.right.and.arrow.up.left", actionKind: .tool(toolName: "compress")),
                 RadialSlice(id: "tool_metadata", title: "METADATA", iconName: "info.circle", actionKind: .tool(toolName: "metadata")),
                 RadialSlice(id: "tool_split", title: "SPLIT", iconName: "rectangle.split.2x1", actionKind: .tool(toolName: "split")),
-                RadialSlice(id: "tool_merge", title: "MERGE", iconName: "doc.on.doc", actionKind: .tool(toolName: "merge")),
-                RadialSlice(id: "tool_organize", title: "ORGANIZE", iconName: "square.grid.2x2", actionKind: .tool(toolName: "organize"))
+                RadialSlice(id: "tool_merge", title: "MERGE", iconName: "doc.on.doc", actionKind: .tool(toolName: "merge"))
             ]
 
         case .archive:

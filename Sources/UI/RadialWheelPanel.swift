@@ -27,32 +27,33 @@ public final class RadialWheelController: ObservableObject {
             currentSide = 2
             let ext = currentURLs.first?.pathExtension ?? ""
             if currentMode == .convert {
-                self.slices = RadialSlice.slices(for: currentCategory, mode: .tools, currentExtension: ext)
+                self.slices = RadialSlice.available(RadialSlice.slices(for: currentCategory, mode: .tools, currentExtension: ext))
                 self.subtitleText = "Side 2: File Tools (Tab / Scroll to flip)"
             } else if currentMode == .tools {
-                self.slices = RadialSlice.slices(for: currentCategory, mode: .actions, currentExtension: ext)
+                self.slices = RadialSlice.available(RadialSlice.slices(for: currentCategory, mode: .actions, currentExtension: ext))
                 self.subtitleText = "Side 2: File Actions (Tab / Scroll to flip)"
             } else {
-                self.slices = RadialSlice.slices(for: currentCategory, mode: .convert, currentExtension: ext)
+                self.slices = RadialSlice.available(RadialSlice.slices(for: currentCategory, mode: .convert, currentExtension: ext))
                 self.subtitleText = "Side 2: Formats (Tab / Scroll to flip)"
             }
         } else {
             currentSide = 1
             let ext = currentURLs.first?.pathExtension ?? ""
-            self.slices = RadialSlice.slices(for: currentCategory, mode: currentMode, currentExtension: ext)
+            self.slices = RadialSlice.available(RadialSlice.slices(for: currentCategory, mode: currentMode, currentExtension: ext))
             self.subtitleText = "Side 1: Primary (Tab / Scroll to flip)"
         }
         self.hoveredIndex = nil
     }
 
-    public func show(at screenPoint: NSPoint, mode: WheelMode, urls: [URL] = []) {
+    /// Sets what the wheel offers, without showing it.
+    func prepare(mode: WheelMode, urls: [URL]) {
         self.currentMode = mode
         self.currentSide = 1
         self.currentURLs = urls
         self.currentCategory = FileCategory.detect(from: urls)
 
         let ext = urls.first?.pathExtension ?? ""
-        self.slices = RadialSlice.slices(for: currentCategory, mode: mode, currentExtension: ext)
+        self.slices = RadialSlice.available(RadialSlice.slices(for: currentCategory, mode: mode, currentExtension: ext))
         // IMPORTANT: hoveredIndex is ALWAYS nil initially! Only highlights when cursor enters a wedge!
         self.hoveredIndex = nil
 
@@ -74,6 +75,10 @@ public final class RadialWheelController: ObservableObject {
         } else {
             self.centerText = ""
         }
+    }
+
+    public func show(at screenPoint: NSPoint, mode: WheelMode, urls: [URL] = []) {
+        prepare(mode: mode, urls: urls)
 
         if panel == nil {
             panel = RadialWheelPanel(controller: self)

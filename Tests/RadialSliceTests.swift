@@ -38,8 +38,8 @@ final class RadialSliceTests: XCTestCase {
         XCTAssertTrue(conv.map { $0.title }.contains("MP3"))
 
         let tools = RadialSlice.slices(for: .video, mode: .tools)
-        XCTAssertEqual(tools.count, 9)
-        XCTAssertEqual(tools.map { $0.title }, ["COMPRESS", "METADATA", "MUTE", "TRIM", "CROP", "SPEED", "SNAPSHOT", "SPLIT", "REDACT"])
+        // CROP, SPEED, SPLIT and REDACT were shown for video but did nothing.
+        XCTAssertEqual(tools.map { $0.title }, ["COMPRESS", "METADATA", "MUTE", "TRIM", "SNAPSHOT"])
     }
 
     func testAudioSlices() {
@@ -50,8 +50,8 @@ final class RadialSliceTests: XCTestCase {
         XCTAssertTrue(conv.map { $0.title }.contains("AAC"))
 
         let tools = RadialSlice.slices(for: .audio, mode: .tools)
-        XCTAssertEqual(tools.count, 7)
-        XCTAssertEqual(tools.map { $0.title }, ["COMPRESS", "METADATA", "NORMALIZE", "VISUALIZE", "TRIM", "CHANNELS", "BLEEP"])
+        // NORMALIZE, VISUALIZE, CHANNELS and BLEEP were shown but did nothing.
+        XCTAssertEqual(tools.map { $0.title }, ["COMPRESS", "METADATA", "TRIM"])
     }
 
     func testPDFSlices() {
@@ -60,8 +60,8 @@ final class RadialSliceTests: XCTestCase {
         XCTAssertEqual(conv.map { $0.title }, ["DOCX", "JPG", "PNG", "EPUB", "TXT", "MD", "HTML", "TIFF"])
 
         let tools = RadialSlice.slices(for: .pdf, mode: .tools)
-        XCTAssertEqual(tools.count, 5)
-        XCTAssertEqual(tools.map { $0.title }, ["COMPRESS", "METADATA", "SPLIT", "MERGE", "ORGANIZE"])
+        // ORGANIZE was shown but did nothing.
+        XCTAssertEqual(tools.map { $0.title }, ["COMPRESS", "METADATA", "SPLIT", "MERGE"])
     }
 
     func testArchiveSlices() {

@@ -30,20 +30,21 @@ public final class MetadataEditorViewModel: ObservableObject {
 
         let out = ImageProcessor.destinationURL(for: url, newExtension: "updated_meta.\(url.pathExtension)")
         do {
-            try MetadataReader.saveMetadata(record: updated, outputURL: out)
-            return out
+            return try MetadataReader.saveMetadata(record: updated, outputURL: out)
         } catch {
             statusMessage = "Save failed: \(error.localizedDescription)"
             return nil
         }
     }
 
-    public func stripAllMetadata() -> URL? {
-        let out = ImageProcessor.destinationURL(for: url, newExtension: "nometa.\(url.pathExtension)")
-        Task {
-            _ = try? await ImageProcessor.stripMetadata(urls: [url])
+    /// Returns the saved copy, or nil after setting `statusMessage` to the reason.
+    public func stripAllMetadata() async -> URL? {
+        do {
+            return try await MetadataReader.stripAll(urls: [url]).first
+        } catch {
+            statusMessage = "Not removed: \(error.localizedDescription)"
+            return nil
         }
-        return out
     }
 
     public func copyAllToClipboard() {
@@ -204,9 +205,8 @@ public struct MetadataEditorView: View {
 
                 Button("Remove All Metadata") {
                     Task {
-                        let outputs = try? await ImageProcessor.stripMetadata(urls: [vm.url])
-                        if let first = outputs?.first {
-                            onSave(first)
+                        if let output = await vm.stripAllMetadata() {
+                            onSave(output)
                         }
                     }
                 }

@@ -48,6 +48,12 @@ public final class ConversionHistoryManager: ObservableObject {
 
     private let storageURL: URL
 
+    /// A history of its own, for tests.
+    init(storageURL: URL) {
+        self.storageURL = storageURL
+        load()
+    }
+
     private init() {
         let fm = FileManager.default
         let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -79,14 +85,17 @@ public final class ConversionHistoryManager: ObservableObject {
         guard let index = items.firstIndex(where: { $0.id == item.id }), !items[index].isUndone else { return }
 
         let fm = FileManager.default
-        for path in item.outputPaths {
-            let url = URL(fileURLWithPath: path)
-            if fm.fileExists(atPath: path) {
-                try? fm.trashItem(at: url, resultingItemURL: nil)
+        var allMoved = true
+        for path in item.outputPaths where !item.sourcePaths.contains(path) && fm.fileExists(atPath: path) {
+            do {
+                try fm.trashItem(at: URL(fileURLWithPath: path), resultingItemURL: nil)
+            } catch {
+                allMoved = false
             }
         }
 
-        items[index].isUndone = true
+        // Stays available when something could not be moved, so it can be tried again.
+        items[index].isUndone = allMoved
         save()
     }
 
@@ -105,6 +114,6 @@ public final class ConversionHistoryManager: ObservableObject {
 
     private func save() {
         guard let data = try? JSONEncoder().encode(items) else { return }
-        try? data.write(to: storageURL)
+        try? data.write(to: storageURL, options: .atomic)
     }
 }

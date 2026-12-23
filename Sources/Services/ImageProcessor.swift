@@ -6,6 +6,8 @@ import UniformTypeIdentifiers
 import PDFKit
 
 public struct ImageProcessor: Sendable {
+    // MARK: - Public operations
+
     public static func convert(
         urls: [URL],
         toExtension ext: String,
@@ -16,39 +18,32 @@ public struct ImageProcessor: Sendable {
     ) async throws -> [URL] {
         var results: [URL] = []
         let targetExt = try PathGuard.sanitizeExtension(ext)
+        try requireWritable(targetExt)
 
         for url in urls {
-            let outputURL = try PathGuard.safeDestinationURL(
-                for: url,
-                newExtension: targetExt,
-                outputDirectory: outputDirectory,
-                overwrite: overwrite
-            )
+            let image = try SourceImage(url: url)
+            let keepsAllFrames = ["pdf", "tiff", "tif", "gif"].contains(targetExt)
+            // A multi-page TIFF becomes one file per page in formats that hold a single image.
+            let separatePages = image.isPaged && !keepsAllFrames
+            let groups = separatePages ? image.frameIndexes.map { [$0] } : [keepsAllFrames ? image.frameIndexes : [image.mainIndex]]
 
-            if targetExt == "pdf" {
-                // Image to PDF
-                if let image = NSImage(contentsOf: url), let pdfData = imageToPDF(image) {
-                    try pdfData.write(to: outputURL)
-                    results.append(outputURL)
-                }
-                continue
+            for (position, indexes) in groups.enumerated() {
+                let outputURL = try PathGuard.safeDestinationURL(
+                    for: url,
+                    newExtension: targetExt,
+                    outputDirectory: outputDirectory,
+                    suffix: groups.count > 1 ? "_page_\(position + 1)" : "",
+                    overwrite: true
+                )
+                results.append(try await SafeOutput.write(to: outputURL, overwrite: overwrite, protecting: urls + results) { staged in
+                    if targetExt == "pdf" {
+                        try pdfData(from: image, indexes: indexes).write(to: staged)
+                    } else {
+                        try encode(image, indexes: indexes, to: staged, format: targetExt, quality: quality, stripMetadata: stripMetadata)
+                    }
+                })
             }
-
-            guard let imageSource = CGImageSourceCreateWithURL(url as CFURL, nil),
-                  let cgImage = CGImageSourceCreateImageAtIndex(imageSource, 0, nil) else {
-                // Fallback via NSImage
-                if let nsImage = NSImage(contentsOf: url),
-                   let cg = nsImage.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-                    try writeCGImage(cg, to: outputURL, format: targetExt, quality: quality, stripMetadata: stripMetadata)
-                    results.append(outputURL)
-                }
-                continue
-            }
-
-            try writeCGImage(cgImage, to: outputURL, format: targetExt, quality: quality, stripMetadata: stripMetadata)
-            results.append(outputURL)
         }
-
         return results
     }
 
@@ -58,54 +53,35 @@ public struct ImageProcessor: Sendable {
         outputDirectory: URL? = nil,
         overwrite: Bool = false
     ) async throws -> [URL] {
-        var results: [URL] = []
-        for url in urls {
-            let ext = (try? PathGuard.sanitizeExtension(url.pathExtension)) ?? "png"
-            let outputURL = try PathGuard.safeDestinationURL(
-                for: url,
-                newExtension: ext,
-                outputDirectory: outputDirectory,
-                suffix: "_compressed",
-                overwrite: overwrite
-            )
-
-            guard let imageSource = CGImageSourceCreateWithURL(url as CFURL, nil),
-                  let cgImage = CGImageSourceCreateImageAtIndex(imageSource, 0, nil) else {
-                continue
+        try await rewrite(urls, suffix: "_compressed", outputDirectory: outputDirectory, overwrite: overwrite) { image, staged, format in
+            try encode(image, indexes: image.frameIndexes, to: staged, format: format, quality: quality)
+            // Lossless formats and already compressed photos can grow; the result is never larger than the source.
+            if format == image.url.pathExtension.lowercased(), fileSize(staged) >= fileSize(image.url) {
+                try FileManager.default.removeItem(at: staged)
+                try FileManager.default.copyItem(at: image.url, to: staged)
             }
-
-            try writeCGImage(cgImage, to: outputURL, format: ext, quality: quality)
-            results.append(outputURL)
         }
-        return results
     }
 
+    /// Removes metadata without touching the encoded picture where the format allows it, and checks
+    /// the result before it is saved. The rotation of a photo and its colour profile are kept.
     public static func stripMetadata(
         urls: [URL],
         outputDirectory: URL? = nil,
         overwrite: Bool = false
     ) async throws -> [URL] {
-        var results: [URL] = []
-        for url in urls {
-            let ext = (try? PathGuard.sanitizeExtension(url.pathExtension)) ?? "png"
-            let outputURL = try PathGuard.safeDestinationURL(
-                for: url,
-                newExtension: ext,
-                outputDirectory: outputDirectory,
-                suffix: "_nometa",
-                overwrite: overwrite
-            )
-
-            guard let imageSource = CGImageSourceCreateWithURL(url as CFURL, nil),
-                  let cgImage = CGImageSourceCreateImageAtIndex(imageSource, 0, nil) else {
-                continue
+        try await rewrite(urls, suffix: "_nometa", outputDirectory: outputDirectory, overwrite: overwrite) { image, staged, format in
+            if format == image.url.pathExtension.lowercased(), MetadataReader.removeAllLosslessly(from: image.url, to: staged),
+               privateMetadata(in: staged).isEmpty {
+                return
             }
-
-            // Write image with empty metadata dictionary
-            try writeCGImage(cgImage, to: outputURL, format: ext, quality: 0.95, stripMetadata: true)
-            results.append(outputURL)
+            try? FileManager.default.removeItem(at: staged)
+            try encode(image, indexes: image.frameIndexes, to: staged, format: format, quality: 0.95, stripMetadata: true)
+            let left = privateMetadata(in: staged)
+            guard left.isEmpty else {
+                throw SafeOutput.failure("Metadata could not be removed completely (\(left.joined(separator: ", "))), so no copy was saved")
+            }
         }
-        return results
     }
 
     public static func cropSquare(
@@ -113,33 +89,14 @@ public struct ImageProcessor: Sendable {
         outputDirectory: URL? = nil,
         overwrite: Bool = false
     ) async throws -> [URL] {
-        var results: [URL] = []
-        for url in urls {
-            let ext = (try? PathGuard.sanitizeExtension(url.pathExtension)) ?? "png"
-            let outputURL = try PathGuard.safeDestinationURL(
-                for: url,
-                newExtension: ext,
-                outputDirectory: outputDirectory,
-                suffix: "_cropped",
-                overwrite: overwrite
-            )
-
-            guard let imageSource = CGImageSourceCreateWithURL(url as CFURL, nil),
-                  let cgImage = CGImageSourceCreateImageAtIndex(imageSource, 0, nil) else {
-                continue
-            }
-
-            let w = cgImage.width
-            let h = cgImage.height
-            let minDim = min(w, h)
-            let cropRect = CGRect(x: (w - minDim) / 2, y: (h - minDim) / 2, width: minDim, height: minDim)
-
-            if let cropped = cgImage.cropping(to: cropRect) {
-                try writeCGImage(cropped, to: outputURL, format: ext, quality: 0.9)
-                results.append(outputURL)
+        try await rewrite(urls, suffix: "_cropped", outputDirectory: outputDirectory, overwrite: overwrite) { image, staged, format in
+            try encode(image, indexes: [image.mainIndex], to: staged, format: format, quality: 0.9) { cgImage in
+                let side = min(cgImage.width, cgImage.height)
+                let rect = CGRect(x: (cgImage.width - side) / 2, y: (cgImage.height - side) / 2, width: side, height: side)
+                guard let cropped = cgImage.cropping(to: rect) else { throw SafeOutput.failure("The image could not be cropped") }
+                return cropped
             }
         }
-        return results
     }
 
     public static func addBackground(
@@ -148,103 +105,392 @@ public struct ImageProcessor: Sendable {
         outputDirectory: URL? = nil,
         overwrite: Bool = false
     ) async throws -> [URL] {
+        try await rewrite(urls, suffix: "_with_bg", outputDirectory: outputDirectory, overwrite: overwrite) { image, staged, format in
+            try encode(image, indexes: [image.mainIndex], to: staged, format: format, quality: 0.9) { cgImage in
+                try redraw(cgImage, background: bgColor.cgColor)
+            }
+        }
+    }
+
+    private static func rewrite(
+        _ urls: [URL],
+        suffix: String,
+        outputDirectory: URL?,
+        overwrite: Bool,
+        _ body: (SourceImage, URL, String) async throws -> Void
+    ) async throws -> [URL] {
         var results: [URL] = []
         for url in urls {
-            let ext = (try? PathGuard.sanitizeExtension(url.pathExtension)) ?? "png"
+            let image = try SourceImage(url: url)
+            let ext = url.pathExtension.lowercased()
+            // PSD, RAW and similar can be read but not written, so the copy is a PNG and is named so.
+            let format = type(for: ext) != nil && (ext != "webp" || canWriteWebP) ? ext : "png"
             let outputURL = try PathGuard.safeDestinationURL(
-                for: url,
-                newExtension: ext,
-                outputDirectory: outputDirectory,
-                suffix: "_with_bg",
-                overwrite: overwrite
+                for: url, newExtension: format, outputDirectory: outputDirectory, suffix: suffix, overwrite: true
             )
-
-            guard let imageSource = CGImageSourceCreateWithURL(url as CFURL, nil),
-                  let cgImage = CGImageSourceCreateImageAtIndex(imageSource, 0, nil) else {
-                continue
-            }
-
-            let width = cgImage.width
-            let height = cgImage.height
-            let colorSpace = CGColorSpaceCreateDeviceRGB()
-            guard let context = CGContext(
-                data: nil,
-                width: width,
-                height: height,
-                bitsPerComponent: 8,
-                bytesPerRow: 0,
-                space: colorSpace,
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-            ) else { continue }
-
-            context.setFillColor(bgColor.cgColor)
-            context.fill(CGRect(x: 0, y: 0, width: width, height: height))
-            context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
-
-            if let newImage = context.makeImage() {
-                try writeCGImage(newImage, to: outputURL, format: ext, quality: 0.9)
-                results.append(outputURL)
-            }
+            results.append(try await SafeOutput.write(to: outputURL, overwrite: overwrite, protecting: urls + results) { staged in
+                try await body(image, staged, format)
+            })
         }
         return results
     }
 
-    private static func writeCGImage(
-        _ image: CGImage,
-        to outputURL: URL,
-        format: String,
-        quality: Double,
-        stripMetadata: Bool = false
-    ) throws {
-        let utType: UTType
-        switch format.lowercased() {
-        case "png": utType = .png
-        case "jpg", "jpeg": utType = .jpeg
-        case "webp": utType = UTType("org.webmproject.webp") ?? .png
-        case "heic": utType = .heic
-        case "tiff", "tif": utType = .tiff
-        case "bmp": utType = .bmp
-        case "avif": utType = UTType("public.avif") ?? .png
-        case "ico": utType = .ico
-        case "icns": utType = .icns
-        case "gif": utType = .gif
-        default: utType = .png
+    // MARK: - Reading
+
+    struct SourceImage {
+        let url: URL
+        let source: CGImageSource
+        let count: Int
+        let typeIdentifier: String
+
+        init(url: URL) throws {
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil), CGImageSourceGetCount(source) > 0 else {
+                throw SafeOutput.failure("\(url.lastPathComponent) is not a readable image")
+            }
+            self.url = url
+            self.source = source
+            self.count = CGImageSourceGetCount(source)
+            self.typeIdentifier = (CGImageSourceGetType(source) as String?) ?? ""
         }
 
-        guard let destination = CGImageDestinationCreateWithURL(outputURL as CFURL, utType.identifier as CFString, 1, nil) else {
-            throw NSError(domain: "Tangerine", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to create image destination for \(utType.identifier)"])
+        var isPaged: Bool { count > 1 && typeIdentifier == UTType.tiff.identifier }
+        var isAnimated: Bool {
+            count > 1 && [UTType.gif.identifier, UTType.png.identifier, UTType.webP.identifier].contains(typeIdentifier)
+        }
+        /// Pages or animation frames. Thumbnails and the sizes inside an icon are not frames.
+        var frameIndexes: [Int] { isPaged || isAnimated ? Array(0..<count) : [mainIndex] }
+
+        /// The picture to use when only one is wanted: the largest size of an icon, else the primary image.
+        var mainIndex: Int {
+            guard [UTType.ico.identifier, UTType.icns.identifier].contains(typeIdentifier) else {
+                return CGImageSourceGetPrimaryImageIndex(source)
+            }
+            return (0..<count).max { width(at: $0) < width(at: $1) } ?? 0
         }
 
-        var options: [CFString: Any] = [
-            kCGImageDestinationLossyCompressionQuality: max(0.05, min(1.0, quality))
-        ]
-        if stripMetadata {
-            options[kCGImageDestinationMetadata] = CGImageMetadataCreateMutable()
-            options[kCGImageMetadataShouldExcludeGPS] = true
-            options[kCGImageMetadataShouldExcludeXMP] = true
+        func properties(at index: Int) -> [CFString: Any] {
+            (CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any]) ?? [:]
         }
 
-        CGImageDestinationAddImage(destination, image, options as CFDictionary)
-        if !CGImageDestinationFinalize(destination) {
-            throw NSError(domain: "Tangerine", code: 2, userInfo: [NSLocalizedDescriptionKey: "Failed to finalize image destination"])
+        private func width(at index: Int) -> Int { properties(at: index)[kCGImagePropertyPixelWidth] as? Int ?? 0 }
+
+        /// The picture as it is meant to be seen: rotation and mirroring applied to the pixels.
+        func uprightImage(at index: Int) throws -> CGImage {
+            let name = url.lastPathComponent
+            guard let image = CGImageSourceCreateImageAtIndex(source, index, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) else {
+                throw SafeOutput.failure("\(name) is damaged or not a supported image")
+            }
+            // ImageIO fills the missing part of a cut off file with grey instead of failing.
+            let status = CGImageSourceGetStatusAtIndex(source, index)
+            guard status == .statusComplete else {
+                throw SafeOutput.failure("\(name) is damaged or incomplete, so it was not converted")
+            }
+            let orientation = properties(at: index)[kCGImagePropertyOrientation] as? UInt32 ?? 1
+            return orientation == 1 ? image : try ImageProcessor.redraw(image, orientation: orientation)
         }
     }
 
-    private static func imageToPDF(_ image: NSImage) -> Data? {
-        let pdfData = NSMutableData()
-        let rect = CGRect(origin: .zero, size: image.size)
-        guard let consumer = CGDataConsumer(data: pdfData as CFMutableData),
-              let context = CGContext(consumer: consumer, mediaBox: nil, nil) else {
-            return nil
-        }
+    // MARK: - Drawing
 
-        context.beginPage(mediaBox: nil)
-        if let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-            context.draw(cgImage, in: rect)
+    /// Draws an image into a new bitmap in its own colour space and depth, turning it upright
+    /// and/or placing it on a background.
+    static func redraw(_ image: CGImage, orientation: UInt32 = 1, background: CGColor? = nil, forceSRGB: Bool = false) throws -> CGImage {
+        let swapped = orientation >= 5 && orientation <= 8
+        let width = swapped ? image.height : image.width
+        let height = swapped ? image.width : image.height
+        let opaque = background != nil || !hasAlpha(image)
+
+        guard let context = makeContext(like: image, width: width, height: height, opaque: opaque, forceSRGB: forceSRGB) else {
+            throw SafeOutput.failure("Not enough memory to process an image of \(width) x \(height) pixels")
         }
-        context.endPage()
+        let bounds = CGRect(x: 0, y: 0, width: width, height: height)
+        if let background {
+            context.setFillColor(background)
+            context.fill(bounds)
+        }
+        let w = CGFloat(width), h = CGFloat(height)
+        switch orientation {
+        case 2: context.concatenate(CGAffineTransform(a: -1, b: 0, c: 0, d: 1, tx: w, ty: 0))
+        case 3: context.concatenate(CGAffineTransform(a: -1, b: 0, c: 0, d: -1, tx: w, ty: h))
+        case 4: context.concatenate(CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: h))
+        case 5: context.concatenate(CGAffineTransform(a: 0, b: -1, c: -1, d: 0, tx: w, ty: h))
+        case 6: context.concatenate(CGAffineTransform(a: 0, b: -1, c: 1, d: 0, tx: 0, ty: h))
+        case 7: context.concatenate(CGAffineTransform(a: 0, b: 1, c: 1, d: 0, tx: 0, ty: 0))
+        case 8: context.concatenate(CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: w, ty: 0))
+        default: break
+        }
+        context.interpolationQuality = .none
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        guard let result = context.makeImage() else { throw SafeOutput.failure("The image could not be drawn") }
+        return result
+    }
+
+    static func hasAlpha(_ image: CGImage) -> Bool {
+        ![.none, .noneSkipFirst, .noneSkipLast].contains(image.alphaInfo)
+    }
+
+    static func makeContext(like image: CGImage, width: Int, height: Int, opaque: Bool, forceSRGB: Bool = false) -> CGContext? {
+        let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
+        let own = image.colorSpace.flatMap { $0.model == .rgb && $0.supportsOutput && !forceSRGB ? $0 : nil }
+        let gray = image.colorSpace.flatMap { $0.model == .monochrome && $0.supportsOutput && opaque && !forceSRGB ? $0 : nil }
+        let deep = image.bitsPerComponent > 8
+        var attempts: [(Int, CGColorSpace, UInt32)] = []
+        if let gray {
+            if deep { attempts.append((16, gray, CGImageAlphaInfo.none.rawValue)) }
+            attempts.append((8, gray, CGImageAlphaInfo.none.rawValue))
+        }
+        let alpha = (opaque ? CGImageAlphaInfo.noneSkipLast : .premultipliedLast).rawValue
+        for space in [own, sRGB].compactMap({ $0 }) {
+            if deep { attempts.append((16, space, alpha)) }
+            attempts.append((8, space, alpha))
+        }
+        for (bits, space, info) in attempts {
+            if let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: bits,
+                                       bytesPerRow: 0, space: space, bitmapInfo: info) {
+                return context
+            }
+        }
+        return nil
+    }
+
+    // MARK: - Writing
+
+    static func type(for format: String) -> UTType? {
+        switch format.lowercased() {
+        case "png": return .png
+        case "jpg", "jpeg": return .jpeg
+        case "webp": return .webP
+        case "heic": return .heic
+        case "tiff", "tif": return .tiff
+        case "bmp": return .bmp
+        case "avif": return UTType("public.avif")
+        case "ico": return .ico
+        case "icns": return .icns
+        case "gif": return .gif
+        default: return nil
+        }
+    }
+
+    static var canWriteWebP: Bool { ToolRunner.cwebp != nil }
+
+    private static func requireWritable(_ format: String) throws {
+        if format == "pdf" { return }
+        guard type(for: format) != nil else { throw SafeOutput.failure("Cannot write .\(format) images") }
+        if format == "webp", !canWriteWebP {
+            throw SafeOutput.failure("macOS cannot write WebP. Install the cwebp tool (brew install webp) to enable it.")
+        }
+    }
+
+    private static func encode(
+        _ image: SourceImage,
+        indexes: [Int],
+        to staged: URL,
+        format: String,
+        quality: Double,
+        stripMetadata: Bool = false,
+        transform: ((CGImage) throws -> CGImage)? = nil
+    ) throws {
+        let frames = try indexes.map { index -> (CGImage, Int) in
+            let upright = try image.uprightImage(at: index)
+            return (try transform?(upright) ?? upright, index)
+        }
+        if format == "webp" {
+            // cwebp reads PNG; frames beyond the first are not supported by it.
+            guard frames.count == 1 else {
+                throw SafeOutput.failure("Animated images cannot be written as WebP")
+            }
+            let png = staged.deletingLastPathComponent().appendingPathComponent("input.png")
+            try write(frames, of: image, to: png, format: "png", quality: 1, stripMetadata: stripMetadata)
+            var arguments = ["-quiet", "-metadata", stripMetadata ? "icc" : "all", "-q", String(Int(quality * 100))]
+            if quality >= 1 { arguments.append("-lossless") }
+            try ToolRunner.check(ToolRunner.cwebp ?? "", arguments + [png.path, "-o", staged.path])
+            return
+        }
+        try write(frames, of: image, to: staged, format: format, quality: quality, stripMetadata: stripMetadata)
+    }
+
+    private static func write(
+        _ frames: [(CGImage, Int)],
+        of image: SourceImage,
+        to staged: URL,
+        format: String,
+        quality: Double,
+        stripMetadata: Bool
+    ) throws {
+        guard let utType = type(for: format) else { throw SafeOutput.failure("Cannot write .\(format) images") }
+        if format == "ico" || format == "icns" {
+            guard let first = frames.first else { throw SafeOutput.failure("The image is empty") }
+            try writeIcon(first.0, to: staged, type: utType)
+            return
+        }
+        guard let destination = CGImageDestinationCreateWithURL(staged as CFURL, utType.identifier as CFString, frames.count, nil) else {
+            throw SafeOutput.failure("This version of macOS cannot write .\(format) images")
+        }
+        if format == "gif", image.isAnimated {
+            CGImageDestinationSetProperties(destination, gifLoopProperties(of: image) as CFDictionary)
+        }
+        for (frame, index) in frames {
+            var picture = frame
+            let isRGBOnly = !["jpg", "jpeg", "tiff", "tif"].contains(format)
+            if ["jpg", "jpeg", "bmp"].contains(format), hasAlpha(picture) {
+                // These formats have no transparency; without this it would turn black.
+                picture = try redraw(picture, background: CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+            } else if isRGBOnly, let model = picture.colorSpace?.model, model != .rgb, model != .monochrome, model != .indexed {
+                picture = try redraw(picture, forceSRGB: true)
+            }
+            var options = stripMetadata ? [:] : carriedProperties(image.properties(at: index), picture: picture)
+            options[kCGImageDestinationLossyCompressionQuality] = max(0.05, min(1.0, quality))
+            if format == "gif" {
+                options[kCGImagePropertyGIFDictionary] = [kCGImagePropertyGIFDelayTime: frameDelay(image.properties(at: index))]
+            }
+            if format == "png", frames.count > 1 {
+                options[kCGImagePropertyPNGDictionary] = [kCGImagePropertyAPNGDelayTime: frameDelay(image.properties(at: index))]
+            }
+            let xmp = stripMetadata ? nil : carriedXMP(from: image.source, index: index)
+            if let xmp {
+                CGImageDestinationAddImageAndMetadata(destination, picture, xmp, options as CFDictionary)
+            } else {
+                CGImageDestinationAddImage(destination, picture, options as CFDictionary)
+            }
+        }
+        guard CGImageDestinationFinalize(destination) else {
+            throw SafeOutput.failure("The .\(format) image could not be written")
+        }
+    }
+
+    /// Dates, camera data, location, captions and resolution of the source, minus everything that
+    /// described the old pixels.
+    private static func carriedProperties(_ source: [CFString: Any], picture: CGImage) -> [CFString: Any] {
+        var result: [CFString: Any] = [kCGImagePropertyOrientation: 1]
+        for key in [kCGImagePropertyGPSDictionary, kCGImagePropertyIPTCDictionary, kCGImagePropertyExifAuxDictionary,
+                    kCGImagePropertyDPIWidth, kCGImagePropertyDPIHeight] {
+            if let value = source[key] { result[key] = value }
+        }
+        if var exif = source[kCGImagePropertyExifDictionary] as? [CFString: Any] {
+            exif[kCGImagePropertyExifPixelXDimension] = picture.width
+            exif[kCGImagePropertyExifPixelYDimension] = picture.height
+            result[kCGImagePropertyExifDictionary] = exif
+        }
+        if var tiff = source[kCGImagePropertyTIFFDictionary] as? [CFString: Any] {
+            tiff[kCGImagePropertyTIFFOrientation] = 1
+            tiff[kCGImagePropertyTIFFCompression] = nil
+            tiff[kCGImagePropertyTIFFPhotometricInterpretation] = nil
+            result[kCGImagePropertyTIFFDictionary] = tiff
+        }
+        return result
+    }
+
+    private static func carriedXMP(from source: CGImageSource, index: Int) -> CGImageMetadata? {
+        guard let metadata = CGImageSourceCopyMetadataAtIndex(source, index, nil),
+              let copy = CGImageMetadataCreateMutableCopy(metadata) else { return nil }
+        CGImageMetadataSetValueWithPath(copy, nil, "tiff:Orientation" as CFString, "1" as CFString)
+        return copy
+    }
+
+    private static func gifLoopProperties(of image: SourceImage) -> [CFString: Any] {
+        let container = CGImageSourceCopyProperties(image.source, nil) as? [CFString: Any]
+        let gif = container?[kCGImagePropertyGIFDictionary] as? [CFString: Any]
+        return [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: gif?[kCGImagePropertyGIFLoopCount] ?? 0]]
+    }
+
+    private static func frameDelay(_ properties: [CFString: Any]) -> Double {
+        let gif = properties[kCGImagePropertyGIFDictionary] as? [CFString: Any]
+        let png = properties[kCGImagePropertyPNGDictionary] as? [CFString: Any]
+        let webp = properties[kCGImagePropertyWebPDictionary] as? [CFString: Any]
+        return gif?[kCGImagePropertyGIFUnclampedDelayTime] as? Double
+            ?? png?[kCGImagePropertyAPNGUnclampedDelayTime] as? Double
+            ?? webp?[kCGImagePropertyWebPUnclampedDelayTime] as? Double
+            ?? 0.1
+    }
+
+    /// Icons hold fixed square sizes: the picture is fitted onto a transparent square and every
+    /// size up to its own resolution is included.
+    private static func writeIcon(_ image: CGImage, to staged: URL, type: UTType) throws {
+        let all = type == .ico ? [16, 32, 48, 128, 256] : [16, 32, 128, 256, 512, 1024]
+        let largest = max(image.width, image.height)
+        let sizes = all.filter { $0 <= largest }.isEmpty ? [all[0]] : all.filter { $0 <= largest }
+        guard let destination = CGImageDestinationCreateWithURL(staged as CFURL, type.identifier as CFString, sizes.count, nil) else {
+            throw SafeOutput.failure("The icon could not be created")
+        }
+        for size in sizes {
+            guard let context = CGContext(data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: 0,
+                                          space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+                throw SafeOutput.failure("The icon could not be drawn")
+            }
+            let scale = CGFloat(size) / CGFloat(largest)
+            let w = CGFloat(image.width) * scale, h = CGFloat(image.height) * scale
+            context.interpolationQuality = .high
+            context.draw(image, in: CGRect(x: (CGFloat(size) - w) / 2, y: (CGFloat(size) - h) / 2, width: w, height: h))
+            guard let icon = context.makeImage() else { throw SafeOutput.failure("The icon could not be drawn") }
+            CGImageDestinationAddImage(destination, icon, nil)
+        }
+        guard CGImageDestinationFinalize(destination) else { throw SafeOutput.failure("The icon could not be written") }
+    }
+
+    /// Saves an edited picture under a new name in the format of its file extension.
+    static func saveEdited(_ picture: CGImage, of url: URL, suffix: String) async throws -> URL {
+        let edited = try await rewrite([url], suffix: suffix, outputDirectory: nil, overwrite: false) { image, staged, format in
+            try encode(image, indexes: [image.mainIndex], to: staged, format: format, quality: 0.95) { _ in picture }
+        }
+        return edited[0]
+    }
+
+    // MARK: - PDF
+
+    /// One page per frame, as large as the picture at its own resolution (72 dpi when it has none).
+    static func pdfData(from image: SourceImage, indexes: [Int]) throws -> Data {
+        let data = NSMutableData()
+        guard let consumer = CGDataConsumer(data: data as CFMutableData),
+              let context = CGContext(consumer: consumer, mediaBox: nil, nil) else {
+            throw SafeOutput.failure("The PDF could not be created")
+        }
+        for index in indexes {
+            let picture = try image.uprightImage(at: index)
+            let properties = image.properties(at: index)
+            func dpi(_ key: CFString) -> CGFloat {
+                let value = (properties[key] as? NSNumber)?.doubleValue ?? 72
+                return value >= 10 ? CGFloat(value) : 72
+            }
+            let swapped = (properties[kCGImagePropertyOrientation] as? UInt32 ?? 1) >= 5
+            let dpiX = dpi(swapped ? kCGImagePropertyDPIHeight : kCGImagePropertyDPIWidth)
+            let dpiY = dpi(swapped ? kCGImagePropertyDPIWidth : kCGImagePropertyDPIHeight)
+            var page = CGRect(x: 0, y: 0, width: CGFloat(picture.width) * 72 / dpiX, height: CGFloat(picture.height) * 72 / dpiY)
+            context.beginPage(mediaBox: &page)
+            context.draw(picture, in: page)
+            context.endPage()
+        }
         context.closePDF()
-        return pdfData as Data
+        return data as Data
+    }
+
+    // MARK: - Checks
+
+    static func fileSize(_ url: URL) -> Int64 {
+        ((try? FileManager.default.attributesOfItem(atPath: url.path)[.size]) as? NSNumber)?.int64Value ?? 0
+    }
+
+    /// Names of personal metadata still present in a file.
+    static func privateMetadata(in url: URL) -> [String] {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return ["unreadable result"] }
+        var found: Set<String> = []
+        for index in 0..<CGImageSourceGetCount(source) {
+            let properties = (CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any]) ?? [:]
+            if properties[kCGImagePropertyGPSDictionary] != nil { found.insert("location") }
+            if properties[kCGImagePropertyIPTCDictionary] != nil { found.insert("IPTC") }
+            for (key, value) in properties where (key as String).hasPrefix("{Maker") && value is [CFString: Any] { found.insert("maker notes") }
+            let tiff = properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any] ?? [:]
+            for key in [kCGImagePropertyTIFFMake, kCGImagePropertyTIFFModel, kCGImagePropertyTIFFArtist, kCGImagePropertyTIFFCopyright,
+                        kCGImagePropertyTIFFDateTime, kCGImagePropertyTIFFSoftware, kCGImagePropertyTIFFImageDescription] where tiff[key] != nil {
+                found.insert(key as String)
+            }
+            let exif = properties[kCGImagePropertyExifDictionary] as? [CFString: Any] ?? [:]
+            for key in [kCGImagePropertyExifDateTimeOriginal, kCGImagePropertyExifDateTimeDigitized, kCGImagePropertyExifUserComment,
+                        kCGImagePropertyExifLensModel, kCGImagePropertyExifBodySerialNumber, kCGImagePropertyExifCameraOwnerName] where exif[key] != nil {
+                found.insert(key as String)
+            }
+        }
+        return found.sorted()
     }
 
     public static func destinationURL(

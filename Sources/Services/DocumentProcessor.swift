@@ -2,6 +2,7 @@ import Foundation
 import AppKit
 import CoreGraphics
 import CoreText
+import ImageIO
 
 public struct DocumentProcessor: Sendable {
     public static func convert(
@@ -22,95 +23,170 @@ public struct DocumentProcessor: Sendable {
                 for: url,
                 newExtension: fileExt,
                 outputDirectory: outputDirectory,
-                overwrite: overwrite
+                overwrite: true
             )
-
-            // 1. Subtitle conversions (SRT, VTT, ASS, SSA -> VTT, SRT, TXT)
-            if srcExt == "srt" || srcExt == "vtt" || srcExt == "ass" || srcExt == "ssa" {
-                let content = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
-                if targetExt == "vtt" {
-                    let vtt = convertSubtitleToVTT(content, sourceExtension: srcExt)
-                    try vtt.write(to: outputURL, atomically: true, encoding: .utf8)
-                    results.append(outputURL)
-                } else if targetExt == "txt" {
-                    let plain = stripSubtitlesToPlain(content, sourceExtension: srcExt)
-                    try plain.write(to: outputURL, atomically: true, encoding: .utf8)
-                    results.append(outputURL)
-                } else if targetExt == "srt" {
-                    let srt = convertSubtitleToSRT(content, sourceExtension: srcExt)
-                    try srt.write(to: outputURL, atomically: true, encoding: .utf8)
-                    results.append(outputURL)
-                }
-                continue
-            }
-
-            // 2. Structured data & spreadsheet conversions (JSON, JSONL, YAML, YML, CSV, TSV)
-            let structuredSources: Set<String> = ["json", "jsonl", "yaml", "yml", "csv", "tsv"]
-            let structuredTargets: Set<String> = ["json", "jsonl", "yaml", "csv", "tsv"]
-            if structuredSources.contains(srcExt) && structuredTargets.contains(targetExt) {
-                if let text = try? String(contentsOf: url, encoding: .utf8),
-                   let converted = try? convertStructuredData(text: text, from: srcExt, to: targetExt) {
-                    try converted.write(to: outputURL, atomically: true, encoding: .utf8)
-                    results.append(outputURL)
-                    continue
-                }
-            }
-
-            // 3. CAD: DXF to SVG / PDF
-            if srcExt == "dxf" && (targetExt == "svg" || targetExt == "pdf") {
-                if let content = try? String(contentsOf: url, encoding: .utf8) {
-                    if targetExt == "svg" {
-                        let svg = dxfToSVG(content)
-                        try svg.write(to: outputURL, atomically: true, encoding: .utf8)
-                        results.append(outputURL)
-                    } else {
-                        let pdfData = dxfToPDF(content)
-                        try pdfData.write(to: outputURL)
-                        results.append(outputURL)
-                    }
-                    continue
-                }
-            }
-
-            // 4. Standard document conversion pipeline
-            let attr = attributedStringFrom(url: url, srcExt: srcExt)
-
-            if targetExt == "pdf" {
-                let pdfData = renderAttributedStringToPDF(attr)
-                try pdfData.write(to: outputURL)
-                results.append(outputURL)
-            } else if targetExt == "docx" {
-                if let docxData = try? attr.data(from: NSRange(location: 0, length: attr.length), documentAttributes: [.documentType: NSAttributedString.DocumentType.officeOpenXML]) {
-                    try docxData.write(to: outputURL)
-                    results.append(outputURL)
-                }
-            } else if targetExt == "rtf" {
-                if let rtfData = try? attr.data(from: NSRange(location: 0, length: attr.length), documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf]) {
-                    try rtfData.write(to: outputURL)
-                    results.append(outputURL)
-                }
-            } else if targetExt == "html" {
-                if srcExt == "md" || srcExt == "markdown" || srcExt == "txt" {
-                    let text = (try? String(contentsOf: url, encoding: .utf8)) ?? attr.string
-                    let html = markdownToHTML(text, title: url.deletingPathExtension().lastPathComponent)
-                    try html.write(to: outputURL, atomically: true, encoding: .utf8)
-                    results.append(outputURL)
-                } else if let htmlData = try? attr.data(from: NSRange(location: 0, length: attr.length), documentAttributes: [.documentType: NSAttributedString.DocumentType.html]) {
-                    try htmlData.write(to: outputURL)
-                    results.append(outputURL)
-                }
-            } else if targetExt == "epub" {
-                let text = plainTextFrom(url: url, srcExt: srcExt)
-                try createEPUB(title: url.deletingPathExtension().lastPathComponent, text: text, destinationURL: outputURL)
-                results.append(outputURL)
-            } else if targetExt == "txt" || targetExt == "md" {
-                let text = plainTextFrom(url: url, srcExt: srcExt)
-                try text.write(to: outputURL, atomically: true, encoding: .utf8)
-                results.append(outputURL)
-            }
+            results.append(try await SafeOutput.write(to: outputURL, overwrite: overwrite, protecting: urls + results) { staged in
+                try await MainActor.run { try render(url, srcExt: srcExt, targetExt: targetExt, to: staged) }
+            })
         }
 
         return results
+    }
+
+    private static let subtitleSources: Set<String> = ["srt", "vtt", "ass", "ssa"]
+    private static let structuredFormats: Set<String> = ["json", "jsonl", "yaml", "yml", "csv", "tsv"]
+    /// Formats the system text importer reads, with their styling.
+    private static let richSources: Set<String> = ["rtf", "rtfd", "docx", "doc", "odt", "html", "htm"]
+    private static let plainSources: Set<String> = ["txt", "log", "md", "markdown", "rst", "tex", "org", "adoc", "typ"]
+    static let readableDocuments = richSources.union(plainSources)
+
+    /// Runs on the main thread, which the system HTML importer requires.
+    @MainActor
+    private static func render(_ url: URL, srcExt: String, targetExt: String, to staged: URL) throws {
+        let name = url.lastPathComponent
+        func write(_ text: String) throws {
+            try text.write(to: staged, atomically: true, encoding: .utf8)
+        }
+
+        // 1. Subtitle conversions (SRT, VTT, ASS, SSA -> VTT, SRT, TXT)
+        if subtitleSources.contains(srcExt) {
+            let content = try readText(url)
+            guard !parseSubtitleCues(content, sourceExtension: srcExt).isEmpty else {
+                throw SafeOutput.failure("No subtitles were found in \(name)")
+            }
+            switch targetExt {
+            case "vtt": try write(convertSubtitleToVTT(content, sourceExtension: srcExt))
+            case "txt": try write(stripSubtitlesToPlain(content, sourceExtension: srcExt))
+            case "srt": try write(convertSubtitleToSRT(content, sourceExtension: srcExt))
+            default: throw SafeOutput.failure("Cannot convert .\(srcExt) to .\(targetExt)")
+            }
+            return
+        }
+
+        // 2. Structured data (JSON, JSONL, YAML, YML, CSV, TSV)
+        if structuredFormats.contains(srcExt) && structuredFormats.contains(targetExt) {
+            try write(try convertStructuredData(text: try readText(url), from: srcExt, to: targetExt))
+            return
+        }
+
+        // 3. Drawings: DXF and SVG
+        if srcExt == "dxf" {
+            let content = try readText(url)
+            guard !parseDXFEntities(content).isEmpty else {
+                throw SafeOutput.failure("\(name) holds no lines, circles, arcs, polylines or text that can be drawn")
+            }
+            switch targetExt {
+            case "svg": try write(dxfToSVG(content))
+            case "pdf": try dxfToPDF(content).write(to: staged)
+            case "png": try writePNG(pdf: dxfToPDF(content), to: staged)
+            default: throw SafeOutput.failure("Cannot convert .dxf to .\(targetExt)")
+            }
+            return
+        }
+        if srcExt == "svg" {
+            let pdf = try svgToPDF(url)
+            switch targetExt {
+            case "pdf": try pdf.write(to: staged)
+            case "png": try writePNG(pdf: pdf, to: staged)
+            default: throw SafeOutput.failure("Cannot convert .svg to .\(targetExt)")
+            }
+            return
+        }
+
+        // 4. Standard document conversion pipeline
+        let attr = try attributedStringFrom(url: url, srcExt: srcExt)
+        guard attr.string.contains(where: { !$0.isWhitespace }) else {
+            throw SafeOutput.failure("No text was found in \(name)")
+        }
+        let all = NSRange(location: 0, length: attr.length)
+        switch targetExt {
+        case "pdf":
+            try renderAttributedStringToPDF(attr).write(to: staged)
+        case "docx":
+            try attr.data(from: all, documentAttributes: [.documentType: NSAttributedString.DocumentType.officeOpenXML]).write(to: staged)
+        case "rtf":
+            try attr.data(from: all, documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf]).write(to: staged)
+        case "html":
+            if srcExt == "md" || srcExt == "markdown" || srcExt == "txt" {
+                try write(markdownToHTML(try readText(url), title: url.deletingPathExtension().lastPathComponent))
+            } else {
+                try attr.data(from: all, documentAttributes: [.documentType: NSAttributedString.DocumentType.html]).write(to: staged)
+            }
+        case "epub":
+            try createEPUB(title: url.deletingPathExtension().lastPathComponent, text: try plainTextFrom(url: url, srcExt: srcExt), destinationURL: staged)
+        case "txt", "md":
+            try write(try plainTextFrom(url: url, srcExt: srcExt))
+        default:
+            throw SafeOutput.failure("Cannot convert .\(srcExt) to .\(targetExt)")
+        }
+    }
+
+    /// Text in whatever encoding the file uses (UTF-8, UTF-16, Korean, Japanese, Western and so on).
+    /// Throws for binary files instead of returning nothing.
+    static func readText(_ url: URL) throws -> String {
+        let data = try Data(contentsOf: url)
+        var text: String?
+        if data.starts(with: [0xFF, 0xFE]) || data.starts(with: [0xFE, 0xFF]) {
+            text = String(data: data, encoding: .utf16)
+        } else if let utf8 = String(data: data, encoding: .utf8) {
+            text = utf8
+        } else {
+            var converted: NSString?
+            let encoding = NSString.stringEncoding(
+                for: data,
+                encodingOptions: [.allowLossyKey: false],
+                convertedString: &converted,
+                usedLossyConversion: nil
+            )
+            if encoding != 0 { text = converted as String? }
+        }
+        guard var text, !text.unicodeScalars.contains(where: { $0.value == 0 }) else {
+            throw SafeOutput.failure("\(url.lastPathComponent) is not a text file, or its encoding is unknown")
+        }
+        if text.hasPrefix("\u{FEFF}") { text.removeFirst() }
+        return text
+    }
+
+    @MainActor
+    private static func svgToPDF(_ url: URL) throws -> Data {
+        guard let image = NSImage(contentsOf: url), image.size.width > 0, image.size.height > 0 else {
+            throw SafeOutput.failure("\(url.lastPathComponent) is not a readable SVG")
+        }
+        let data = NSMutableData()
+        var box = CGRect(origin: .zero, size: image.size)
+        guard let consumer = CGDataConsumer(data: data as CFMutableData), let context = CGContext(consumer: consumer, mediaBox: &box, nil) else {
+            throw SafeOutput.failure("The PDF could not be created")
+        }
+        context.beginPDFPage(nil)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+        image.draw(in: box)
+        NSGraphicsContext.restoreGraphicsState()
+        context.endPDFPage()
+        context.closePDF()
+        return data as Data
+    }
+
+    /// Draws a one page drawing at twice its size, keeping the background transparent.
+    private static func writePNG(pdf: Data, to staged: URL) throws {
+        guard let provider = CGDataProvider(data: pdf as CFData), let page = CGPDFDocument(provider)?.page(at: 1) else {
+            throw SafeOutput.failure("The drawing could not be read")
+        }
+        let box = page.getBoxRect(.mediaBox)
+        let scale = min(2, 16_000 / max(box.width, box.height))
+        guard let context = CGContext(data: nil, width: max(1, Int((box.width * scale).rounded())), height: max(1, Int((box.height * scale).rounded())),
+                                      bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            throw SafeOutput.failure("The drawing is too large")
+        }
+        context.scaleBy(x: scale, y: scale)
+        context.drawPDFPage(page)
+        guard let image = context.makeImage(),
+              let destination = CGImageDestinationCreateWithURL(staged as CFURL, "public.png" as CFString, 1, nil) else {
+            throw SafeOutput.failure("The PNG could not be created")
+        }
+        CGImageDestinationAddImage(destination, image, nil)
+        guard CGImageDestinationFinalize(destination) else { throw SafeOutput.failure("The PNG could not be written") }
     }
 
     // MARK: - Subtitle Processing (SRT, VTT, ASS, SSA)
@@ -257,17 +333,7 @@ public struct DocumentProcessor: Sendable {
             }
             return out
         }
-        // Fallback line-based conversion
-        let lines = content.components(separatedBy: .newlines)
-        var result = "WEBVTT\n\n"
-        for line in lines {
-            if line.contains("-->") {
-                result += line.replacingOccurrences(of: ",", with: ".") + "\n"
-            } else {
-                result += line + "\n"
-            }
-        }
-        return result
+        return "WEBVTT\n"
     }
 
     private static func convertSubtitleToSRT(_ content: String, sourceExtension: String) -> String {
@@ -281,20 +347,7 @@ public struct DocumentProcessor: Sendable {
             }
             return out
         }
-        let lines = content.components(separatedBy: .newlines)
-        var result = ""
-        var count = 1
-        for line in lines {
-            if line.trimmingCharacters(in: .whitespaces) == "WEBVTT" { continue }
-            if line.contains("-->") {
-                result += "\(count)\n"
-                count += 1
-                result += line.replacingOccurrences(of: ".", with: ",") + "\n"
-            } else {
-                result += line + "\n"
-            }
-        }
-        return result
+        return ""
     }
 
     private static func stripSubtitlesToPlain(_ content: String, sourceExtension: String) -> String {
@@ -302,16 +355,7 @@ public struct DocumentProcessor: Sendable {
         if !cues.isEmpty {
             return cues.map(\.text).joined(separator: "\n") + "\n"
         }
-        let lines = content.components(separatedBy: .newlines)
-        var result = ""
-        for line in lines {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.isEmpty || trimmed == "WEBVTT" { continue }
-            if Int(trimmed) != nil { continue }
-            if trimmed.contains("-->") { continue }
-            result += trimmed + "\n"
-        }
-        return result
+        return ""
     }
 
     // MARK: - Structured Data & Tabular Processing (CSV, TSV, JSON, JSONL, YAML)
@@ -324,13 +368,13 @@ public struct DocumentProcessor: Sendable {
 
         switch normTarget {
         case "json":
-            let data = try JSONSerialization.data(withJSONObject: parsed.rootObject, options: [.prettyPrinted, .sortedKeys])
+            let data = try JSONSerialization.data(withJSONObject: shortNumbers(parsed.rootObject), options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes, .fragmentsAllowed])
             return (String(data: data, encoding: .utf8) ?? "[]") + "\n"
 
         case "jsonl":
             var lines: [String] = []
-            for record in parsed.records {
-                let data = try JSONSerialization.data(withJSONObject: record, options: [.sortedKeys])
+            for record in (parsed.rootObject as? [Any]) ?? [parsed.rootObject] {
+                let data = try JSONSerialization.data(withJSONObject: shortNumbers(record), options: [.sortedKeys, .withoutEscapingSlashes, .fragmentsAllowed])
                 if let line = String(data: data, encoding: .utf8) {
                     lines.append(line)
                 }
@@ -338,17 +382,34 @@ public struct DocumentProcessor: Sendable {
             return lines.joined(separator: "\n") + (lines.isEmpty ? "" : "\n")
 
         case "yaml":
-            return jsonToYAML(parsed.rootObject, indent: 0)
+            return YAMLText.write(parsed.rootObject)
 
-        case "csv":
-            return serializeDelimitedTable(headers: parsed.headers, rows: parsed.records, separator: ",")
-
-        case "tsv":
-            return serializeDelimitedTable(headers: parsed.headers, rows: parsed.records, separator: "\t")
+        case "csv", "tsv":
+            let separator = normTarget == "csv" ? "," : "\t"
+            // Table to table: every cell is carried over as it is, whatever the header looks like.
+            if normSrc == "csv" || normSrc == "tsv" {
+                let rows = delimitedRows(text, separator: normSrc == "csv" ? "," : "\t")
+                return rows.map { $0.map { escapeDelimitedField($0, separator: separator) }.joined(separator: separator) + "\n" }.joined()
+            }
+            guard !parsed.headers.isEmpty else {
+                throw SafeOutput.failure("The input holds no records that fit into a table")
+            }
+            return serializeDelimitedTable(headers: parsed.headers, rows: parsed.records, separator: separator)
 
         default:
             throw NSError(domain: "Tangerine.Document", code: 20, userInfo: [NSLocalizedDescriptionKey: "Unsupported structured target format: \(targetExt)"])
         }
+    }
+
+    /// JSONSerialization would write 0.1 as 0.10000000000000001; decimals keep the short form.
+    private static func shortNumbers(_ value: Any) -> Any {
+        if let map = value as? [String: Any] { return map.mapValues(shortNumbers) }
+        if let list = value as? [Any] { return list.map(shortNumbers) }
+        if let number = value as? NSNumber, !(number is NSDecimalNumber), CFNumberIsFloatType(number), number.doubleValue.isFinite {
+            let decimal = NSDecimalNumber(string: "\(number.doubleValue)", locale: Locale(identifier: "en_US_POSIX"))
+            return decimal.doubleValue == number.doubleValue ? decimal : number
+        }
+        return value
     }
 
     private struct ParsedStructuredData {
@@ -382,7 +443,7 @@ public struct DocumentProcessor: Sendable {
             return try parseJSONL(text)
 
         case "yaml":
-            let obj = parseYAML(text)
+            let obj = try YAMLText.read(text)
             return normalizeJSONRoot(obj)
 
         default:
@@ -391,26 +452,16 @@ public struct DocumentProcessor: Sendable {
     }
 
     private static func parseJSONL(_ text: String) throws -> ParsedStructuredData {
-        var records: [[String: Any]] = []
-        var headerSet: Set<String> = []
-        var orderedHeaders: [String] = []
-
-        for rawLine in text.components(separatedBy: .newlines) {
-            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        var values: [Any] = []
+        for (number, line) in text.components(separatedBy: "\n").enumerated() {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty { continue }
-            guard let data = trimmed.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: data) else {
-                throw NSError(domain: "Tangerine.Document", code: 23, userInfo: [NSLocalizedDescriptionKey: "Invalid JSONL line"])
+            guard let value = try? JSONSerialization.jsonObject(with: Data(trimmed.utf8), options: [.fragmentsAllowed]) else {
+                throw NSError(domain: "Tangerine.Document", code: 23, userInfo: [NSLocalizedDescriptionKey: "Line \(number + 1) is not valid JSON"])
             }
-            if let dict = obj as? [String: Any] {
-                records.append(dict)
-                for k in dict.keys.sorted() where !headerSet.contains(k) {
-                    headerSet.insert(k)
-                    orderedHeaders.append(k)
-                }
-            }
+            values.append(value)
         }
-        return ParsedStructuredData(rootObject: records, records: records, headers: orderedHeaders.sorted())
+        return normalizeJSONRoot(values)
     }
 
     private static func normalizeJSONRoot(_ obj: Any) -> ParsedStructuredData {
@@ -423,90 +474,80 @@ public struct DocumentProcessor: Sendable {
         } else if let dict = obj as? [String: Any] {
             return ParsedStructuredData(rootObject: dict, records: [dict], headers: dict.keys.sorted())
         } else if let arr = obj as? [Any] {
-            let wrapped = arr.enumerated().map { ["index": $0.offset, "value": "\($0.element)"] as [String: Any] }
+            let wrapped = arr.enumerated().map { ["index": $0.offset, "value": $0.element] as [String: Any] }
             return ParsedStructuredData(rootObject: arr, records: wrapped, headers: ["index", "value"])
         }
-        return ParsedStructuredData(rootObject: [obj], records: [["value": "\(obj)"]], headers: ["value"])
+        return ParsedStructuredData(rootObject: obj, records: [["value": obj]], headers: ["value"])
     }
 
     /// RFC 4180 compliant delimited table parser supporting quoted fields, embedded delimiters,
     /// escaped quotes (""), and multi-line quoted values.
     public static func parseDelimitedTable(_ text: String, separator: Character) -> (headers: [String], rows: [[String: String]]) {
-        var rawRows: [[String]] = []
-        var currentRow: [String] = []
-        var currentField = ""
-        var inQuotes = false
+        let rawRows = delimitedRows(text, separator: separator)
+        guard let firstRow = rawRows.first else { return ([], []) }
 
-        let chars = Array(text)
-        var i = 0
-        while i < chars.count {
-            let ch = chars[i]
-            if inQuotes {
-                if ch == "\"" {
-                    if i + 1 < chars.count && chars[i + 1] == "\"" {
-                        currentField.append("\"")
-                        i += 2
-                        continue
-                    } else {
-                        inQuotes = false
-                        i += 1
-                        continue
-                    }
-                } else {
-                    currentField.append(ch)
-                    i += 1
-                    continue
-                }
-            } else {
-                if ch == "\"" && currentField.isEmpty {
-                    inQuotes = true
-                    i += 1
-                    continue
-                } else if ch == separator {
-                    currentRow.append(currentField)
-                    currentField = ""
-                    i += 1
-                    continue
-                } else if ch == "\r" || ch == "\n" {
-                    if ch == "\r" && i + 1 < chars.count && chars[i + 1] == "\n" {
-                        i += 1
-                    }
-                    currentRow.append(currentField)
-                    currentField = ""
-                    if !(currentRow.count == 1 && currentRow[0].isEmpty) {
-                        rawRows.append(currentRow)
-                    }
-                    currentRow = []
-                    i += 1
-                    continue
-                } else {
-                    currentField.append(ch)
-                    i += 1
-                    continue
-                }
+        // Every column keeps a name of its own: records are keyed by header, so a repeated or
+        // empty header would otherwise drop a whole column.
+        var headers: [String] = []
+        for index in 0..<(rawRows.map(\.count).max() ?? 0) {
+            var name = index < firstRow.count ? firstRow[index].trimmingCharacters(in: .whitespaces) : ""
+            if name.isEmpty { name = "column_\(index + 1)" }
+            let base = name
+            var counter = 2
+            while headers.contains(name) {
+                name = "\(base)_\(counter)"
+                counter += 1
             }
+            headers.append(name)
         }
-
-        if !currentField.isEmpty || !currentRow.isEmpty {
-            currentRow.append(currentField)
-            if !(currentRow.count == 1 && currentRow[0].isEmpty) {
-                rawRows.append(currentRow)
-            }
-        }
-
-        guard let firstRow = rawRows.first else {
-            return ([], [])
-        }
-        let headers = firstRow.map { $0.trimmingCharacters(in: .whitespaces) }
-        var records: [[String: String]] = []
-        for row in rawRows.dropFirst() {
-            var dict: [String: String] = [:]
-            for (idx, header) in headers.enumerated() where !header.isEmpty {
-                dict[header] = idx < row.count ? row[idx] : ""
-            }
-            records.append(dict)
+        let records = rawRows.dropFirst().map { row in
+            Dictionary(uniqueKeysWithValues: headers.enumerated().map { ($0.element, $0.offset < row.count ? row[$0.offset] : "") })
         }
         return (headers, records)
+    }
+
+    /// Rows and cells exactly as stored. Works on Unicode scalars because Swift treats the
+    /// Windows line ending CR LF as one single character.
+    static func delimitedRows(_ text: String, separator: Character) -> [[String]] {
+        var rows: [[String]] = []
+        var row: [String] = []
+        var field = String.UnicodeScalarView()
+        var inQuotes = false
+        let split = separator.unicodeScalars.first!
+        let scalars = Array(text.unicodeScalars)
+
+        func endRow() {
+            row.append(String(field))
+            field = String.UnicodeScalarView()
+            if row != [""] { rows.append(row) }
+            row = []
+        }
+
+        var i = 0
+        while i < scalars.count {
+            let scalar = scalars[i]
+            let next = i + 1 < scalars.count ? scalars[i + 1] : nil
+            if inQuotes {
+                if scalar == "\"" {
+                    if next == "\"" { field.append("\""); i += 1 } else { inQuotes = false }
+                } else {
+                    field.append(scalar)
+                }
+            } else if scalar == "\"" && field.isEmpty {
+                inQuotes = true
+            } else if scalar == split {
+                row.append(String(field))
+                field = String.UnicodeScalarView()
+            } else if scalar == "\r" || scalar == "\n" {
+                if scalar == "\r" && next == "\n" { i += 1 }
+                endRow()
+            } else {
+                field.append(scalar)
+            }
+            i += 1
+        }
+        if !field.isEmpty || !row.isEmpty { endRow() }
+        return rows
     }
 
     /// RFC 4180 compliant delimited table serializer.
@@ -529,6 +570,8 @@ public struct DocumentProcessor: Sendable {
                           let data = try? JSONSerialization.data(withJSONObject: arr, options: [.sortedKeys]),
                           let jsonStr = String(data: data, encoding: .utf8) {
                     str = jsonStr
+                } else if let number = val as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() {
+                    str = number.boolValue ? "true" : "false"
                 } else {
                     str = "\(val)"
                 }
@@ -540,7 +583,7 @@ public struct DocumentProcessor: Sendable {
     }
 
     private static func escapeDelimitedField(_ value: String, separator: String) -> String {
-        let needsQuotes = value.contains(separator) || value.contains("\"") || value.contains("\n") || value.contains("\r")
+        let needsQuotes = value.contains(separator) || value.contains("\"") || value.unicodeScalars.contains { $0 == "\n" || $0 == "\r" }
         if needsQuotes {
             let escaped = value.replacingOccurrences(of: "\"", with: "\"\"")
             return "\"\(escaped)\""
@@ -548,202 +591,9 @@ public struct DocumentProcessor: Sendable {
         return value
     }
 
-    private static func jsonToYAML(_ object: Any, indent: Int) -> String {
-        let pad = String(repeating: "  ", count: indent)
-        if let dict = object as? [String: Any] {
-            if dict.isEmpty { return "\(pad){}\n" }
-            var out = ""
-            for (key, val) in dict.sorted(by: { $0.key < $1.key }) {
-                if let subDict = val as? [String: Any] {
-                    out += "\(pad)\(key):\n" + jsonToYAML(subDict, indent: indent + 1)
-                } else if let subArr = val as? [Any] {
-                    out += "\(pad)\(key):\n" + jsonToYAML(subArr, indent: indent + 1)
-                } else {
-                    out += "\(pad)\(key): \(formatYAMLScalar(val))\n"
-                }
-            }
-            return out
-        } else if let arr = object as? [Any] {
-            if arr.isEmpty { return "\(pad)[]\n" }
-            var out = ""
-            for val in arr {
-                if let sub = val as? [String: Any] {
-                    let sorted = sub.sorted(by: { $0.key < $1.key })
-                    if let first = sorted.first {
-                        if let nestedDict = first.value as? [String: Any] {
-                            out += "\(pad)- \(first.key):\n" + jsonToYAML(nestedDict, indent: indent + 2)
-                        } else if let nestedArr = first.value as? [Any] {
-                            out += "\(pad)- \(first.key):\n" + jsonToYAML(nestedArr, indent: indent + 2)
-                        } else {
-                            out += "\(pad)- \(first.key): \(formatYAMLScalar(first.value))\n"
-                        }
-                        let itemPad = String(repeating: "  ", count: indent + 1)
-                        for pair in sorted.dropFirst() {
-                            if let nestedDict = pair.value as? [String: Any] {
-                                out += "\(itemPad)\(pair.key):\n" + jsonToYAML(nestedDict, indent: indent + 2)
-                            } else if let nestedArr = pair.value as? [Any] {
-                                out += "\(itemPad)\(pair.key):\n" + jsonToYAML(nestedArr, indent: indent + 2)
-                            } else {
-                                out += "\(itemPad)\(pair.key): \(formatYAMLScalar(pair.value))\n"
-                            }
-                        }
-                    } else {
-                        out += "\(pad)- {}\n"
-                    }
-                } else {
-                    out += "\(pad)- \(formatYAMLScalar(val))\n"
-                }
-            }
-            return out
-        }
-        return "\(pad)\(formatYAMLScalar(object))\n"
-    }
-
-    private static func formatYAMLScalar(_ value: Any) -> String {
-        if value is NSNull { return "null" }
-        if let b = value as? Bool { return b ? "true" : "false" }
-        if let n = value as? NSNumber {
-            if CFGetTypeID(n) == CFBooleanGetTypeID() {
-                return n.boolValue ? "true" : "false"
-            }
-            return "\(n)"
-        }
-        let s = "\(value)"
-        if s.isEmpty { return "\"\"" }
-        let needsQuotes = s.contains(":") || s.contains("#") || s.contains("\n") || s.contains("\"") || s.hasPrefix(" ") || s.hasSuffix(" ") || s.hasPrefix("-")
-        if needsQuotes {
-            let escaped = s
-                .replacingOccurrences(of: "\\", with: "\\\\")
-                .replacingOccurrences(of: "\"", with: "\\\"")
-                .replacingOccurrences(of: "\n", with: "\\n")
-            return "\"\(escaped)\""
-        }
-        return s
-    }
-
-    /// Parses common YAML mappings and sequences of mappings into Foundation types.
+    /// Parses YAML into Foundation types; an empty dictionary when the text cannot be read.
     public static func parseYAML(_ yaml: String) -> Any {
-        let rawLines = yaml
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .components(separatedBy: "\n")
-
-        var lines: [(indent: Int, text: String)] = []
-        for raw in rawLines {
-            let trimmed = raw.trimmingCharacters(in: .whitespaces)
-            if trimmed.isEmpty || trimmed.hasPrefix("#") || trimmed == "---" || trimmed == "..." {
-                continue
-            }
-            let indent = raw.prefix(while: { $0 == " " }).count
-            lines.append((indent, trimmed))
-        }
-
-        guard let first = lines.first else { return [String: Any]() }
-
-        if first.text.hasPrefix("-") {
-            var list: [[String: Any]] = []
-            var currentItem: [String: Any]? = nil
-
-            for (_, text) in lines {
-                if text.hasPrefix("-") {
-                    if let existing = currentItem {
-                        list.append(existing)
-                    }
-                    currentItem = [:]
-                    let afterDash = String(text.dropFirst()).trimmingCharacters(in: .whitespaces)
-                    if !afterDash.isEmpty, let (k, v) = splitYAMLKeyValue(afterDash) {
-                        currentItem?[k] = parseYAMLScalar(v)
-                    }
-                } else if let (k, v) = splitYAMLKeyValue(text) {
-                    if currentItem == nil { currentItem = [:] }
-                    currentItem?[k] = parseYAMLScalar(v)
-                }
-            }
-            if let existing = currentItem {
-                list.append(existing)
-            }
-            return list
-        } else {
-            var idx = 0
-            return parseYAMLMapping(lines: lines, index: &idx, baseIndent: first.indent)
-        }
-    }
-
-    private static func parseYAMLMapping(lines: [(indent: Int, text: String)], index: inout Int, baseIndent: Int) -> [String: Any] {
-        var result: [String: Any] = [:]
-        while index < lines.count {
-            let (indent, text) = lines[index]
-            if indent < baseIndent { break }
-            if text.hasPrefix("-") { break }
-
-            guard let (key, valStr) = splitYAMLKeyValue(text) else {
-                index += 1
-                continue
-            }
-            index += 1
-            if valStr.isEmpty {
-                if index < lines.count && lines[index].indent > indent {
-                    let nextIndent = lines[index].indent
-                    if lines[index].text.hasPrefix("-") {
-                        var arr: [Any] = []
-                        while index < lines.count && lines[index].indent >= nextIndent && lines[index].text.hasPrefix("-") {
-                            let itemText = String(lines[index].text.dropFirst()).trimmingCharacters(in: .whitespaces)
-                            index += 1
-                            if let (ik, iv) = splitYAMLKeyValue(itemText) {
-                                var itemDict: [String: Any] = [ik: parseYAMLScalar(iv)]
-                                while index < lines.count && lines[index].indent > nextIndent && !lines[index].text.hasPrefix("-") {
-                                    if let (subK, subV) = splitYAMLKeyValue(lines[index].text) {
-                                        itemDict[subK] = parseYAMLScalar(subV)
-                                    }
-                                    index += 1
-                                }
-                                arr.append(itemDict)
-                            } else if !itemText.isEmpty {
-                                arr.append(parseYAMLScalar(itemText))
-                            }
-                        }
-                        result[key] = arr
-                    } else {
-                        result[key] = parseYAMLMapping(lines: lines, index: &index, baseIndent: nextIndent)
-                    }
-                } else {
-                    result[key] = ""
-                }
-            } else {
-                result[key] = parseYAMLScalar(valStr)
-            }
-        }
-        return result
-    }
-
-    private static func splitYAMLKeyValue(_ line: String) -> (String, String)? {
-        guard let colonIdx = line.firstIndex(of: ":") else { return nil }
-        let key = String(line[..<colonIdx]).trimmingCharacters(in: .whitespaces)
-        guard !key.isEmpty else { return nil }
-        let value = String(line[line.index(after: colonIdx)...]).trimmingCharacters(in: .whitespaces)
-        return (unquoteYAMLScalar(key), value)
-    }
-
-    private static func parseYAMLScalar(_ raw: String) -> Any {
-        if raw == "{}" { return [String: Any]() }
-        if raw == "[]" { return [Any]() }
-        if raw.hasPrefix("\"") && raw.hasSuffix("\"") && raw.count >= 2 {
-            return unquoteYAMLScalar(raw)
-        }
-        if raw.hasPrefix("'") && raw.hasSuffix("'") && raw.count >= 2 {
-            return unquoteYAMLScalar(raw)
-        }
-        return raw
-    }
-
-    private static func unquoteYAMLScalar(_ raw: String) -> String {
-        if (raw.hasPrefix("\"") && raw.hasSuffix("\"")) || (raw.hasPrefix("'") && raw.hasSuffix("'")), raw.count >= 2 {
-            let inner = String(raw.dropFirst().dropLast())
-            return inner
-                .replacingOccurrences(of: "\\n", with: "\n")
-                .replacingOccurrences(of: "\\\"", with: "\"")
-                .replacingOccurrences(of: "\\\\", with: "\\")
-        }
-        return raw
+        (try? YAMLText.read(yaml)) ?? [String: Any]()
     }
 
     // MARK: - CAD DXF Parser and Vector Renderer (SVG & PDF)
@@ -925,16 +775,6 @@ public struct DocumentProcessor: Sendable {
 
     public static func dxfToSVG(_ dxf: String) -> String {
         let entities = parseDXFEntities(dxf)
-        if entities.isEmpty {
-            return """
-            <?xml version="1.0" encoding="UTF-8"?>
-            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000" stroke="#222222" stroke-width="2" fill="none">
-              <rect x="50" y="50" width="900" height="900" stroke="#FF6B00" stroke-width="4" rx="20" fill="#FFF9F0"/>
-              <text x="500" y="500" text-anchor="middle" font-family="system-ui" font-size="28" fill="#FF6B00">Tangerine CAD Render</text>
-            </svg>
-            """
-        }
-
         let b = computeDXFBounds(entities)
         let width = max(1.0, b.maxX - b.minX)
         let height = max(1.0, b.maxY - b.minY)
@@ -1009,15 +849,6 @@ public struct DocumentProcessor: Sendable {
         context.setStrokeColor(NSColor.black.cgColor)
         context.setLineWidth(1.5)
 
-        if entities.isEmpty {
-            let attr = NSAttributedString(string: "Tangerine CAD Render", attributes: [
-                .font: NSFont.boldSystemFont(ofSize: 20),
-                .foregroundColor: NSColor.black
-            ])
-            let line = CTLineCreateWithAttributedString(attr)
-            context.textPosition = CGPoint(x: 200, y: 396)
-            CTLineDraw(line, context)
-        } else {
             for entity in entities {
                 switch entity {
                 case let .line(x1, y1, x2, y2):
@@ -1054,7 +885,6 @@ public struct DocumentProcessor: Sendable {
                     CTLineDraw(line, context)
                 }
             }
-        }
 
         context.endPDFPage()
         context.closePDF()
@@ -1100,35 +930,93 @@ public struct DocumentProcessor: Sendable {
         return pdfData as Data
     }
 
-    public static func attributedStringFrom(url: URL, srcExt: String) -> NSAttributedString {
-        if srcExt == "rtf" || srcExt == "rtfd" || srcExt == "docx" || srcExt == "doc" || srcExt == "html" || srcExt == "htm" {
-            if let attr = try? NSAttributedString(url: url, options: [:], documentAttributes: nil) {
-                return attr
-            }
+    @MainActor
+    public static func attributedStringFrom(url: URL, srcExt: String) throws -> NSAttributedString {
+        if srcExt == "html" || srcExt == "htm" {
+            return try importHTML(try readText(url), baseURL: url.deletingLastPathComponent())
         }
-
-        let text = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+        if richSources.contains(srcExt) {
+            return try NSAttributedString(url: url, options: [:], documentAttributes: nil)
+        }
+        if srcExt == "epub" {
+            let result = NSMutableAttributedString()
+            for (html, folder) in try epubChapters(url) {
+                result.append(try importHTML(html, baseURL: folder))
+                result.append(NSAttributedString(string: "\n"))
+            }
+            return result
+        }
+        let text = try readText(url)
         if srcExt == "md" || srcExt == "markdown" {
-            let html = markdownToHTML(text, title: url.deletingPathExtension().lastPathComponent)
-            if let data = html.data(using: .utf8),
-               let attr = try? NSAttributedString(data: data, options: [.documentType: NSAttributedString.DocumentType.html, .characterEncoding: String.Encoding.utf8.rawValue], documentAttributes: nil) {
-                return attr
-            }
+            return try importHTML(markdownToHTML(text, title: url.deletingPathExtension().lastPathComponent), baseURL: nil)
         }
-
         return NSAttributedString(string: text, attributes: [
             .font: NSFont.systemFont(ofSize: 12),
             .foregroundColor: NSColor.black
         ])
     }
 
-    public static func plainTextFrom(url: URL, srcExt: String) -> String {
-        if srcExt == "rtf" || srcExt == "rtfd" || srcExt == "docx" || srcExt == "doc" || srcExt == "html" || srcExt == "htm" {
-            if let attr = try? NSAttributedString(url: url, options: [:], documentAttributes: nil) {
-                return attr.string
+    @MainActor
+    public static func plainTextFrom(url: URL, srcExt: String) throws -> String {
+        if richSources.contains(srcExt) || srcExt == "epub" {
+            return try attributedStringFrom(url: url, srcExt: srcExt).string
+        }
+        return try readText(url)
+    }
+
+    /// The system importer would download pictures, styles and frames named in the page, which
+    /// tells their servers that the file was opened. Everything remote is removed first.
+    @MainActor
+    private static func importHTML(_ html: String, baseURL: URL?) throws -> NSAttributedString {
+        var options: [NSAttributedString.DocumentReadingOptionKey: Any] = [
+            .documentType: NSAttributedString.DocumentType.html,
+            .characterEncoding: String.Encoding.utf8.rawValue
+        ]
+        if let baseURL { options[.baseURL] = baseURL }
+        return try NSAttributedString(data: Data(withoutRemoteContent(html).utf8), options: options, documentAttributes: nil)
+    }
+
+    static func withoutRemoteContent(_ html: String) -> String {
+        let rules = [
+            #"(?is)<script\b.*?</script\s*>"#,
+            #"(?is)<(?:iframe|frame|object|embed|base|script|video|audio|source|applet)\b[^>]*>"#,
+            #"(?is)<meta\b[^>]*http-equiv\s*=\s*["']?refresh[^>]*>"#,
+            #"(?is)<(?:img|link|input|image|use)\b[^>]*(?:https?:|ftp:|["'=\s]//)[^>]*>"#,
+            #"(?is)\bbackground\s*=\s*["']?\s*(?:https?:|ftp:|//)[^"'\s>]*["']?"#,
+            #"(?is)@import[^;<]*;?"#,
+            #"(?is)url\(\s*["']?\s*(?:https?:|ftp:|//)[^)]*\)"#
+        ]
+        return rules.reduce(html) { $0.replacingOccurrences(of: $1, with: "", options: .regularExpression) }
+    }
+
+    /// The chapters of an EPUB in reading order.
+    private static func epubChapters(_ url: URL) throws -> [(html: String, folder: URL?)] {
+        func member(_ path: String) throws -> Data {
+            var pattern = ""
+            for ch in path { pattern += "[*?".contains(ch) ? "[\(ch)]" : String(ch) }
+            return try ToolRunner.check("/usr/bin/unzip", ["-p", "--", url.path, pattern]).output
+        }
+        func nodes(_ data: Data, _ path: String) throws -> [XMLElement] {
+            try XMLDocument(data: data, options: [.nodeLoadExternalEntitiesNever]).nodes(forXPath: path).compactMap { $0 as? XMLElement }
+        }
+        let unreadable = SafeOutput.failure("\(url.lastPathComponent) is not a readable EPUB")
+        guard let packagePath = try nodes(try member("META-INF/container.xml"), "//*[local-name()='rootfile']").first?
+            .attribute(forName: "full-path")?.stringValue else { throw unreadable }
+        let package = try member(packagePath)
+        var files: [String: String] = [:]
+        for item in try nodes(package, "//*[local-name()='manifest']/*[local-name()='item']") {
+            if let id = item.attribute(forName: "id")?.stringValue, let href = item.attribute(forName: "href")?.stringValue {
+                files[id] = href.removingPercentEncoding ?? href
             }
         }
-        return (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+        let folder = (packagePath as NSString).deletingLastPathComponent
+        let chapters = try nodes(package, "//*[local-name()='spine']/*[local-name()='itemref']").map { item -> (html: String, folder: URL?) in
+            guard let id = item.attribute(forName: "idref")?.stringValue, let href = files[id] else { throw unreadable }
+            let path = ((folder as NSString).appendingPathComponent(href) as NSString).standardizingPath
+            return (String(decoding: try member(path), as: UTF8.self), nil)
+        }
+        guard !chapters.isEmpty else { throw unreadable }
+        return chapters
     }
 
     public static func markdownToHTML(_ md: String, title: String = "Document") -> String {
@@ -1159,7 +1047,7 @@ public struct DocumentProcessor: Sendable {
 
         var inPre = false
         var inList = false
-        let lines = md.components(separatedBy: .newlines)
+        let lines = md.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: .newlines)
 
         for rawLine in lines {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
@@ -1233,6 +1121,7 @@ public struct DocumentProcessor: Sendable {
     public static func createEPUB(title: String, text: String, destinationURL: URL) throws {
         let fm = FileManager.default
         let tempDir = fm.temporaryDirectory.appendingPathComponent("epub_\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: tempDir) }
         let metaInf = tempDir.appendingPathComponent("META-INF")
         let oebps = tempDir.appendingPathComponent("OEBPS")
         try fm.createDirectory(at: metaInf, withIntermediateDirectories: true)
@@ -1252,7 +1141,9 @@ public struct DocumentProcessor: Sendable {
         try containerXML.write(to: metaInf.appendingPathComponent("container.xml"), atomically: true, encoding: .utf8)
 
         let safeTitle = escapeHTML(title)
-        let bodyHTML = text.components(separatedBy: .newlines).map { "<p>\(escapeHTML($0))</p>" }.joined(separator: "\n")
+        // XML 1.0 has no way to write control characters.
+        let printable = String(String.UnicodeScalarView(text.unicodeScalars.filter { $0.value >= 0x20 || $0 == "\n" || $0 == "\t" || $0 == "\r" }))
+        let bodyHTML = printable.components(separatedBy: .newlines).map { "<p>\(escapeHTML($0))</p>" }.joined(separator: "\n")
         let chapterXHTML = """
         <?xml version="1.0" encoding="UTF-8"?>
         <!DOCTYPE html>
@@ -1266,6 +1157,16 @@ public struct DocumentProcessor: Sendable {
         """
         try chapterXHTML.write(to: oebps.appendingPathComponent("chapter1.xhtml"), atomically: true, encoding: .utf8)
 
+        let navigation = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE html>
+        <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+        <head><title>\(safeTitle)</title></head>
+        <body><nav epub:type="toc"><ol><li><a href="chapter1.xhtml">\(safeTitle)</a></li></ol></nav></body>
+        </html>
+        """
+        try navigation.write(to: oebps.appendingPathComponent("nav.xhtml"), atomically: true, encoding: .utf8)
+
         let bookId = UUID().uuidString
         let contentOPF = """
         <?xml version="1.0" encoding="UTF-8"?>
@@ -1273,9 +1174,11 @@ public struct DocumentProcessor: Sendable {
             <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
                 <dc:title>\(safeTitle)</dc:title>
                 <dc:identifier id="BookId">urn:uuid:\(bookId)</dc:identifier>
-                <dc:language>en</dc:language>
+                <dc:language>und</dc:language>
+                <meta property="dcterms:modified">\(ISO8601DateFormatter().string(from: Date()))</meta>
             </metadata>
             <manifest>
+                <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
                 <item id="chapter1" href="chapter1.xhtml" media-type="application/xhtml+xml"/>
             </manifest>
             <spine>
@@ -1285,13 +1188,9 @@ public struct DocumentProcessor: Sendable {
         """
         try contentOPF.write(to: oebps.appendingPathComponent("content.opf"), atomically: true, encoding: .utf8)
 
+        // The type marker has to come first and uncompressed, or readers reject the book.
         try? fm.removeItem(at: destinationURL)
-        let zipProcess = Process()
-        zipProcess.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
-        zipProcess.currentDirectoryURL = tempDir
-        zipProcess.arguments = ["-q", "-r", destinationURL.path, "mimetype", "META-INF", "OEBPS"]
-        try zipProcess.run()
-        zipProcess.waitUntilExit()
-        try? fm.removeItem(at: tempDir)
+        try ToolRunner.check("/usr/bin/zip", ["-q", "-X", "-0", destinationURL.path, "mimetype"], currentDirectory: tempDir)
+        try ToolRunner.check("/usr/bin/zip", ["-q", "-X", "-r", destinationURL.path, "META-INF", "OEBPS"], currentDirectory: tempDir)
     }
 }

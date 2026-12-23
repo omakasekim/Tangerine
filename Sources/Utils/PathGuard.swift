@@ -202,12 +202,30 @@ public struct PathGuard: Sendable {
 
     /// Verifies that `candidate` lies strictly inside `directory` after path standardization.
     public static func verifyContainment(candidate: URL, within directory: URL) throws {
-        let dirPath = directory.standardizedFileURL.path
-        let candPath = candidate.standardizedFileURL.path
+        // Standardizing drops "/private" only from paths that exist, so a folder and a file about to be
+        // created in it could look unrelated. Both are compared by their real location instead.
+        let dirPath = realLocation(directory.standardizedFileURL)
+        let file = candidate.standardizedFileURL
+        let candPath = (realLocation(file.deletingLastPathComponent()) as NSString).appendingPathComponent(file.lastPathComponent)
         let prefix = dirPath.hasSuffix("/") ? dirPath : dirPath + "/"
         guard candPath.hasPrefix(prefix), candPath != dirPath else {
             throw PathGuardError.pathTraversal(candPath)
         }
+    }
+
+    /// Path with symbolic links resolved in the part that exists.
+    private static func realLocation(_ url: URL) -> String {
+        var existing = url
+        var missing: [String] = []
+        while existing.path != "/" {
+            if let resolved = realpath(existing.path, nil) {
+                defer { free(resolved) }
+                return missing.reduce(String(cString: resolved)) { ($0 as NSString).appendingPathComponent($1) }
+            }
+            missing.insert(existing.lastPathComponent, at: 0)
+            existing.deleteLastPathComponent()
+        }
+        return url.path
     }
 
     /// Validates an array of relative archive member paths (and optional symlink targets)
@@ -321,82 +339,44 @@ public struct PathGuard: Sendable {
     /// Inspects a ZIP or TAR/GZIP/TGZ archive on disk before extraction and throws if unsafe.
     public static func validateArchive(at archiveURL: URL) throws {
         let ext = archiveURL.pathExtension.lowercased()
-        let lowerPath = archiveURL.lastPathComponent.lowercased()
 
         if ext == "zip" || ext == "epub" {
             let entries = try listZipEntries(at: archiveURL)
             try validateArchiveEntryPaths(entries)
-        } else if ext == "tar" || ext == "gz" || ext == "tgz" || ext == "bz2" || ext == "tbz2" || ext == "xz" || ext == "txz" || lowerPath.hasSuffix(".tar.gz") {
+        } else if ext == "tar" || ext == "gz" || ext == "tgz" || ext == "bz2" || ext == "tbz2" || ext == "xz" || ext == "txz"
+                    || ext == "7z" || ext == "rar" || ext == "iso" || ext == "cab" {
             let entries = try listTarEntries(at: archiveURL)
             try validateArchiveEntryPaths(entries)
         } else {
-            // Try zip listing first for unknown archive extensions (ArchiveProcessor defaults to ditto -x -k)
+            // Anything else has to be a ZIP container under another name.
             let entries = try listZipEntries(at: archiveURL)
             try validateArchiveEntryPaths(entries)
         }
     }
 
     private static func listZipEntries(at archiveURL: URL) throws -> [(path: String, linkTarget: String?)] {
-        let process = Process()
-        let stdout = Pipe()
-        let stderr = Pipe()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/zipinfo")
-        process.arguments = ["-1", "--", archiveURL.path]
-        process.standardOutput = stdout
-        process.standardError = stderr
-
+        // zipinfo returns 0 on success, 1 on warnings (like empty zip), >=2 on errors
+        let listing: ToolRunner.Result
         do {
-            try process.run()
+            listing = try ToolRunner.run("/usr/bin/zipinfo", ["-1", "--", archiveURL.path])
         } catch {
             throw PathGuardError.archiveInspectionFailed(error.localizedDescription)
         }
-
-        let outData = stdout.fileHandleForReading.readDataToEndOfFile()
-        let errData = stderr.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-
-        // zipinfo returns 0 on success, 1 on warnings (like empty zip), >=2 on errors
-        if process.terminationStatus >= 2 {
-            // Fallback to unzip -Z1 (handles some zip variants)
-            let fallback = Process()
-            let fbOut = Pipe()
-            let fbErr = Pipe()
-            fallback.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
-            fallback.arguments = ["-Z1", "--", archiveURL.path]
-            fallback.standardOutput = fbOut
-            fallback.standardError = fbErr
-            try? fallback.run()
-            let fbData = fbOut.fileHandleForReading.readDataToEndOfFile()
-            fallback.waitUntilExit()
-            if fallback.terminationStatus == 0 {
-                let text = String(data: fbData, encoding: .utf8) ?? ""
-                let names = text.components(separatedBy: .newlines).filter { !$0.isEmpty }
-                return try attachZipLinkTargets(names: names, archiveURL: archiveURL)
-            }
-            let errMsg = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "exit code \(process.terminationStatus)"
-            throw PathGuardError.archiveInspectionFailed(errMsg)
+        guard listing.status < 2 else {
+            throw PathGuardError.archiveInspectionFailed(listing.errorText.isEmpty ? "exit code \(listing.status)" : listing.errorText)
         }
+        return try attachZipLinkTargets(names: lines(listing.output), archiveURL: archiveURL)
+    }
 
-        let text = String(data: outData, encoding: .utf8) ?? ""
-        let names = text.components(separatedBy: .newlines).filter { !$0.isEmpty }
-        return try attachZipLinkTargets(names: names, archiveURL: archiveURL)
+    /// Output lines. Bytes that are not UTF-8 are replaced, never dropped: an unreadable name
+    /// must not make the whole listing look empty and therefore safe.
+    private static func lines(_ data: Data) -> [String] {
+        String(decoding: data, as: UTF8.self).components(separatedBy: "\n").filter { !$0.isEmpty }
     }
 
     private static func runCapturingOutput(_ executable: String, _ arguments: [String]) -> (status: Int32, output: Data) {
-        let process = Process()
-        let stdout = Pipe()
-        process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = arguments
-        process.standardOutput = stdout
-        process.standardError = Pipe()
-        do {
-            try process.run()
-        } catch {
-            return (-1, Data())
-        }
-        let data = stdout.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        return (process.terminationStatus, data)
+        guard let result = try? ToolRunner.run(executable, arguments) else { return (-1, Data()) }
+        return (result.status, result.output)
     }
 
     /// ZIP members carry their Unix mode, and `ditto -x -k` restores symlink members as real
@@ -408,8 +388,8 @@ public struct PathGuard: Sendable {
         archiveURL: URL
     ) throws -> [(path: String, linkTarget: String?)] {
         let listing = runCapturingOutput("/usr/bin/zipinfo", ["-s", "--", archiveURL.path])
-        let lines = (String(data: listing.output, encoding: .utf8) ?? "")
-            .components(separatedBy: .newlines)
+        let lines = String(decoding: listing.output, as: UTF8.self)
+            .components(separatedBy: "\n")
             .filter { line in
                 !line.isEmpty
                     && !line.hasPrefix("Archive:")
@@ -458,62 +438,33 @@ public struct PathGuard: Sendable {
     }
 
     private static func listTarEntries(at archiveURL: URL) throws -> [(path: String, linkTarget: String?, isHardLink: Bool)] {
-        let process = Process()
-        let stdout = Pipe()
-        let stderr = Pipe()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-        process.arguments = ["-tvf", archiveURL.path]
-        process.standardOutput = stdout
-        process.standardError = stderr
-
+        let verbose: ToolRunner.Result
+        let plain: ToolRunner.Result
         do {
-            try process.run()
+            verbose = try ToolRunner.run("/usr/bin/tar", ["-tvf", archiveURL.path])
+            // `tar -tf` gives the exact member paths, whatever spaces they contain.
+            plain = try ToolRunner.run("/usr/bin/tar", ["-tf", archiveURL.path])
         } catch {
             throw PathGuardError.archiveInspectionFailed(error.localizedDescription)
         }
-
-        let outData = stdout.fileHandleForReading.readDataToEndOfFile()
-        let errData = stderr.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-
-        if process.terminationStatus != 0 {
-            let errMsg = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "exit code \(process.terminationStatus)"
-            throw PathGuardError.archiveInspectionFailed(errMsg)
+        guard verbose.status == 0, plain.status == 0 else {
+            throw PathGuardError.archiveInspectionFailed(verbose.errorText.isEmpty ? "exit code \(verbose.status)" : verbose.errorText)
         }
 
-        // Also get exact member paths with `tar -tf` to handle spaces in filenames cleanly
-        let listProc = Process()
-        let listOut = Pipe()
-        listProc.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-        listProc.arguments = ["-tf", archiveURL.path]
-        listProc.standardOutput = listOut
-        listProc.standardError = Pipe()
-        try? listProc.run()
-        let listData = listOut.fileHandleForReading.readDataToEndOfFile()
-        listProc.waitUntilExit()
-
-        let rawNames = (String(data: listData, encoding: .utf8) ?? "")
-            .components(separatedBy: .newlines)
-            .filter { !$0.isEmpty }
-        let verboseLines = (String(data: outData, encoding: .utf8) ?? "")
-            .components(separatedBy: .newlines)
-            .filter { !$0.isEmpty }
-
-        var entries: [(path: String, linkTarget: String?, isHardLink: Bool)] = []
-        for (idx, name) in rawNames.enumerated() {
-            var linkTarget: String? = nil
-            var isHardLink = false
-            if idx < verboseLines.count {
-                let vLine = verboseLines[idx]
-                if vLine.hasPrefix("l"), let arrowRange = vLine.range(of: " -> ") {
-                    linkTarget = String(vLine[arrowRange.upperBound...])
-                } else if vLine.hasPrefix("h"), let linkRange = vLine.range(of: " link to ") {
-                    linkTarget = String(vLine[linkRange.upperBound...])
-                    isHardLink = true
-                }
+        let names = lines(plain.output)
+        let details = lines(verbose.output)
+        guard names.count == details.count else {
+            throw PathGuardError.archiveInspectionFailed("could not match archive members to their details")
+        }
+        return try zip(names, details).map { name, detail in
+            guard let kind = detail.first, kind == "l" || kind == "h" else { return (name, nil, false) }
+            // Matched together with the name: a member called "a -> b" must not hide its real target.
+            let separator = kind == "l" ? " -> " : " link to "
+            guard let range = detail.range(of: " \(name)\(separator)") else {
+                throw PathGuardError.archiveInspectionFailed("could not read the target of '\(name)'")
             }
-            entries.append((name, linkTarget, isHardLink))
+            let target = String(detail[range.upperBound...])
+            return (name, target.isEmpty ? "/" : target, kind == "h")
         }
-        return entries
     }
 }

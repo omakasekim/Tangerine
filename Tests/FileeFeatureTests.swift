@@ -18,8 +18,8 @@ final class FileeFeatureTests: XCTestCase {
 
     @MainActor
     func testConversionHistoryAndUndo() {
-        let history = ConversionHistoryManager.shared
-        history.clearAll()
+        // Its own file: the shared one is the history of the person running the tests.
+        let history = ConversionHistoryManager(storageURL: tempDir.appendingPathComponent("history.json"))
 
         let dummyOutput = tempDir.appendingPathComponent("output.png")
         try? "test data".data(using: .utf8)?.write(to: dummyOutput)
@@ -93,8 +93,10 @@ final class FileeFeatureTests: XCTestCase {
 
     @MainActor
     func testDonutFlipSide() {
+        SettingsStore.shared.playSounds = false
+        defer { SettingsStore.shared.playSounds = true }
         let controller = RadialWheelController.shared
-        controller.show(at: .zero, mode: .convert, urls: [URL(fileURLWithPath: "/test.jpg")])
+        controller.prepare(mode: .convert, urls: [URL(fileURLWithPath: "/test.jpg")])
         XCTAssertEqual(controller.currentSide, 1)
 
         controller.flipSide()
