@@ -7,11 +7,12 @@
 ## Features
 
 * **Instant Radial Wheel**: Hold a modifier key while dragging files in Finder to summon an interactive radial wheel around your mouse cursor.
-  * **`Shift`**: **Format Conversions** (PNG, JPG, WebP, HEIC, AVIF, TIFF, PDF, MP4, MP3, ICO, ICNS, CSV, TSV, JSON, JSONL, YAML, SVG, etc.)
-  * **`Command`**: **File Tools** (Compress, Strip Metadata, Crop, Mute, Trim, Snapshot, Split, Merge, Extract)
+  * **`Shift`**: **Format Conversions** (PNG, JPG, HEIC, AVIF, TIFF, PDF, MP4, ICO, ICNS, CSV, TSV, JSON, JSONL, YAML, SVG, etc.; WebP, MP3 and some others need a helper, see [Formats](#formats))
+  * **`Command`**: **File Tools** (Compress, Metadata, Crop, Annotate, Redact, Mute, Trim, Snapshot, Split, Merge, Extract)
   * **`Control`**: **File Actions** (AirDrop, Floating Shelf, Copy, Move, Copy Path, Terminal)
 * **Two-Sided Donut (Flip Side)**: Press `Tab` or use mouse scroll wheel to flip the radial wheel between Side 1 (primary formats) and Side 2 (tools and actions) on the fly.
-* **Watch Folders**: Automatically convert incoming files in designated directories with settling detection (ignores incomplete downloads, `.crdownload`, and Finder copying sentinels).
+* **Your originals stay safe**: Every result is finished in a hidden folder first and then moved to its name in one step. See [What happens to your files](#what-happens-to-your-files).
+* **Watch Folders**: Automatically convert incoming files in designated directories with settling detection (ignores incomplete downloads, `.crdownload`, and Finder copying sentinels). Originals move to the Trash only if you ask for it, and only after the result was saved.
 * **Recent Conversions & Undo**: Track completed conversion history in the Drop Zone window with one-click "Undo" that safely moves output files to the macOS Trash.
 * **Direct Web Drag**: Drag images and URLs directly out of Chrome, Safari, Firefox, and Edge into Tangerine to automatically fetch and convert them.
 * **Command-Line Interface (`tangerine-cli`)**: Full headless CLI built-in (`convert`, `tool`, `inspect`, `validate`, `watch`, `formats`, `version`) with structured `--json` output.
@@ -20,6 +21,40 @@
 * **Drop Zone / Simulator Window**: Test and use the radial wheel directly from the menu bar anytime, or manage Watch Folders and Recent Conversions.
 * **Floating Shelf**: Pin a drawer to the screen edge to collect files and drag them into other apps.
 * **Floating Progress HUD**: Notification card indicating conversion status with one-click "Reveal in Finder".
+
+---
+
+## What happens to your files
+
+* An original is never changed, replaced or deleted. This holds with `--overwrite` too, which only replaces results of earlier runs.
+* A name that is already taken gets a number (`photo_1.jpg`). Two inputs with the same name never replace each other's result.
+* A conversion that fails, is cancelled or gives an empty file leaves nothing behind and is reported as failed. Damaged, cut off and password protected files are failures, not blank results.
+* **Photos** are turned upright and keep their colour profile, resolution, date, camera data and location. Transparency becomes white in JPG and BMP, which cannot store it. A TIFF with several pages becomes one file per page, or one PDF. Animations become a still picture, except in GIF, TIFF and PDF.
+* **Strip Metadata** covers images, PDF, video and audio. It removes location, dates, camera and author data, checks images and PDFs before saving, and leaves the picture or sound itself untouched where the format allows it. Bookmarks of a PDF are not carried over. Other kinds of files are refused.
+* **Compress** never gives a larger file: if nothing can be saved, the copy holds the original data. PDF text stays text, and video keeps its dimensions (HEVC).
+* **Trim** in the wheel keeps the first 10 seconds; use `--start` and `--end` on the command line for other parts. Cuts do not re-encode, so they can be off by a moment.
+* **Web pages** (`.html`) are converted without loading remote pictures, styles or scripts.
+
+## Formats
+
+| From | To |
+| --- | --- |
+| Images (also PSD, RAW, JPEG 2000 and others macOS reads) | JPG, PNG, HEIC, TIFF, AVIF, BMP, PDF, ICO, ICNS, WebP (1) |
+| Video | MP4, MOV, GIF (up to 800 px, 10 frames per second), MKV, WebM, AVI, WMV, MP3 (2) |
+| Audio | M4A, WAV, FLAC, AIFF, AAC, MP3, OGG, Opus, WMA (2) |
+| PDF | JPG, PNG, TIFF as displayed; DOCX, RTF, EPUB, TXT, MD, HTML as text only (scans are read with on-device text recognition) |
+| TXT, MD, HTML, RTF, DOCX, DOC, ODT, EPUB | PDF, DOCX, HTML, TXT, MD, EPUB, RTF |
+| CSV, TSV, JSON, JSONL, YAML | each other, and PDF as plain text |
+| SRT, VTT, ASS, SSA | SRT, VTT, TXT |
+| SVG | PDF, PNG |
+| DXF (lines, circles, arcs, light polylines and text; other entities are not drawn) | SVG, PDF, PNG |
+| Folders, and ZIP, TAR, GZ, BZ2, XZ, 7Z, RAR, ISO, CAB | ZIP, TAR, TAR.GZ (archives are repacked) |
+| Everything else | ZIP |
+
+1. macOS cannot write WebP. Tangerine uses `cwebp` if it is installed (`brew install webp`).
+2. MKV, WebM, AVI, WMV, MP3, OGG, Opus and WMA, and reading files macOS cannot open, need `ffmpeg` (`brew install ffmpeg`). The copies in `Resources/Tools` are signed for a sandboxed app and do not start outside one. The wheel hides formats that are not available; the command line explains what is missing.
+
+YAML with anchors, tags or several documents is refused instead of being read incompletely.
 
 ---
 
@@ -72,17 +107,23 @@ swift run tangerine-cli inspect Resources/MenuBarIcon.png --json
 swift run tangerine-cli convert photo.png --to jpg --quality 85 --strip-metadata -o ./out --json
 swift run tangerine-cli convert document.pdf --to tiff --dpi 300 -o ./out --json
 
-# Run headless file tools (compress, strip-metadata, crop-square, add-bg, split, merge, extract)
+# Run headless file tools (compress, strip-metadata, crop-square, add-bg, split, merge, extract, mute, snapshot, trim)
 swift run tangerine-cli tool compress photo.png -o ./out --json
 swift run tangerine-cli tool split document.pdf -o ./out --json
+swift run tangerine-cli tool trim clip.mp4 --start 5 --end 20 -o ./out
 swift run tangerine-cli tool merge page1.pdf page2.pdf -o ./out --json
 
 # Validate archives against Zip-Slip / Tar-Slip path traversal before extraction
 swift run tangerine-cli validate archive.zip --json
 
 # Watch a folder and automatically convert incoming files
-swift run tangerine-cli watch ~/Downloads/Incoming --to pdf
+swift run tangerine-cli watch ~/Downloads/Incoming --to pdf -o ./out
+
+# File names that start with a dash go after --
+swift run tangerine-cli convert --to jpg -- -photo.png
 ```
+
+Unknown options and unusable values are errors, and the command line never changes the settings of the app.
 
 ---
 
@@ -91,7 +132,7 @@ swift run tangerine-cli watch ~/Downloads/Incoming --to pdf
 ### Build and test with Swift Package Manager
 ```bash
 swift build
-swift test
+# Runs all tests. With only the Command Line Tools selected, `swift test` skips the XCTest suites without saying so.
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test
 python3 Scripts/verify_pipeline.py
 ```

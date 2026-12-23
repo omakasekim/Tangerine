@@ -2,6 +2,37 @@
 
 All notable changes to Tangerine are documented in this file.
 
+## [Unreleased]
+
+### Fixed: lost or damaged files
+- Watch folders with "move originals" put the original in the Trash even when its conversion had failed. It now moves only after every result was saved.
+- Results are written to a hidden folder and moved into place in one step. A failed or cancelled conversion no longer leaves a partial file or destroys an earlier result, and `--overwrite` can no longer replace an original or another result of the same batch. A snapshot no longer replaces an existing `_snapshot.png`.
+- Redaction boxes were saved upside down and, on rotated photos, in the wrong place, so the marked area stayed readable.
+- Failures were shown as success: damaged and cut off images, locked PDFs, unreadable documents (blank PDF), unreadable merge inputs (crash), empty drawings (a placeholder picture), and tools that did nothing.
+
+### Fixed: wrong or degraded results
+- Photos lost their rotation, date, camera data and location; transparency turned black in JPG; multi-page TIFFs lost all pages but the first; large images were cut off in PDFs; ICO and ICNS failed for most sizes; PSD and similar were saved as PNG under the wrong extension.
+- Strip Metadata did nothing for PDF, video and audio, and lost the rotation of photos. It now covers all of them and checks images and PDFs.
+- MP3, WAV, FLAC, OGG, Opus, AIFF, WMA, AAC, MKV, WebM, AVI and WMV files were MP4 data under another name. They are now real. Surround channels and 24-bit sound are kept, MOV and MP4 are repacked without quality loss, muted videos keep their rotation, compressed videos keep their size, and GIFs play at the right speed.
+- PDF: compressing turned text into 72 dpi pictures; rotated and cropped pages were drawn wrongly.
+- CSV files with Windows line endings became a single row, and repeated, unnamed or extra columns were dropped. JSON, JSONL and YAML lost nested lists, types and lines that are not objects. Text in Korean, UTF-16 and other encodings became empty.
+- Converting an archive packed the archive itself instead of its contents. File names starting with `@`, and non-English names in TAR files when started from Finder, now work. New EPUB files follow the format, and EPUB files can be read.
+- An output folder that did not exist yet was refused below `/private`, `/tmp` and `/var`.
+- Media tools ignored the output folder. The command line changed the settings and watch rules of the app, and skipped unknown options and files starting with a dash without a word.
+
+### Security
+- A TAR link whose name contains ` -> ` could hide a target outside the folder, and archive listings that were not UTF-8 counted as empty and safe. HTML files no longer load remote content.
+
+### Added
+- Text recognition for scanned PDFs, SVG to PDF and PNG, DXF to PNG, extraction of 7Z, RAR, ISO, CAB and single GZ and BZ2 files, `--start` and `--end` for trim, `-o` for watch, and tags, length and location of video and audio in the inspector.
+
+### Changed
+- Tools and formats that never worked are gone from the menus: speed, split, crop and redact for video; normalize, visualize, channels and bleep; organize; and conversions of fonts, 3D models, maps, slides and Excel files, which can be packed as ZIP.
+- WebP needs `cwebp`; MP3, OGG, Opus, WMA, MKV, WebM, AVI and WMV need `ffmpeg`.
+
+### Tests
+- The suites no longer show the wheel, play a sound or clear the conversion history of the person running them.
+
 ## [0.4.0] - 2026-12-22
 
 ### Security
