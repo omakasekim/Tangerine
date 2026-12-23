@@ -132,6 +132,10 @@ enum ToolRunner {
         let status: Int32
         let output: Data
         let errorText: String
+        let signalled: Bool
+
+        /// "exit 1", or "signal 5" for a tool that was stopped.
+        var ending: String { "\(signalled ? "signal" : "exit") \(status)" }
     }
 
     private final class Box: @unchecked Sendable { var data = Data() }
@@ -166,35 +170,18 @@ enum ToolRunner {
         group.wait()
         process.waitUntilExit()
         let text = String(decoding: errors.data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-        return Result(status: process.terminationStatus, output: output, errorText: text)
+        return Result(status: process.terminationStatus, output: output, errorText: text,
+                      signalled: process.terminationReason == .uncaughtSignal)
     }
 
     /// Like `run`, but a non-zero exit becomes an error with the tool's own message.
     @discardableResult
     static func check(_ executable: String, _ arguments: [String], currentDirectory: URL? = nil, outputFile: URL? = nil) throws -> Result {
         let result = try run(executable, arguments, currentDirectory: currentDirectory, outputFile: outputFile)
-        guard result.status == 0 else {
+        guard result.status == 0, !result.signalled else {
             let tool = URL(fileURLWithPath: executable).lastPathComponent
-            throw SafeOutput.failure(result.errorText.isEmpty ? "\(tool) failed (exit \(result.status))" : "\(tool): \(result.errorText.suffix(600))")
+            throw SafeOutput.failure(result.errorText.isEmpty ? "\(tool) failed (\(result.ending))" : "\(tool): \(result.errorText.suffix(600))")
         }
         return result
-    }
-
-    // MARK: Optional encoders
-
-    /// The bundled ffmpeg and cwebp are signed for a sandboxed parent and stop at launch outside
-    /// one, so each candidate is started once before it is trusted.
-    static let ffmpeg = firstWorking("ffmpeg", probe: ["-version"])
-    static let cwebp = firstWorking("cwebp", probe: ["-version"])
-
-    private static func firstWorking(_ name: String, probe: [String]) -> String? {
-        var candidates: [String] = []
-        if let bundled = Bundle.main.url(forResource: name, withExtension: nil, subdirectory: "Tools") {
-            candidates.append(bundled.path)
-        }
-        candidates += ["/opt/homebrew/bin/\(name)", "/usr/local/bin/\(name)", "/opt/local/bin/\(name)"]
-        return candidates.first { path in
-            FileManager.default.isExecutableFile(atPath: path) && (try? run(path, probe))?.status == 0
-        }
     }
 }

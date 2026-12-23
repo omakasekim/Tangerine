@@ -55,8 +55,7 @@ public extension RadialSlice {
     static func available(_ slices: [RadialSlice]) -> [RadialSlice] {
         slices.filter { slice in
             guard case .convert(let target) = slice.actionKind else { return true }
-            if target == "webp" { return ImageProcessor.canWriteWebP }
-            return !MediaProcessor.ffmpegOnlyTargets.contains(target) || ToolRunner.ffmpeg != nil
+            return HelperTools.reasonUnavailable(target) == nil
         }
     }
 

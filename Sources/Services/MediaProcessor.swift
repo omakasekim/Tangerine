@@ -5,10 +5,8 @@ import ImageIO
 import UniformTypeIdentifiers
 
 /// Video and audio. macOS writes MP4, MOV, M4A, WAV, AIFF, FLAC and AAC itself; the other formats
-/// need a working ffmpeg and fail with an explanation without one.
+/// need an ffmpeg with the right encoders (see `HelperTools`) and fail with an explanation without one.
 public struct MediaProcessor: Sendable {
-    static let ffmpegOnlyTargets: Set<String> = ["mp3", "ogg", "opus", "wma", "mkv", "webm", "avi", "wmv"]
-
     // MARK: - Public operations
 
     public static func convert(
@@ -28,7 +26,7 @@ public struct MediaProcessor: Sendable {
             case "mp4", "mov": try await exportVideo(from: url, to: staged, strip: strip)
             case "gif": try await videoToGIF(from: url, to: staged)
             case "m4a", "wav", "aiff", "flac", "aac": try await exportAudio(from: url, to: staged, format: target, strip: strip)
-            case _ where ffmpegOnlyTargets.contains(target): try await exportWithFFmpeg(from: url, to: staged, format: target, strip: strip)
+            case _ where HelperTools.requiredEncoders[target] != nil: try await exportWithFFmpeg(from: url, to: staged, format: target, strip: strip)
             default: throw SafeOutput.failure("Cannot convert media to .\(target)")
             }
         }
@@ -223,9 +221,12 @@ public struct MediaProcessor: Sendable {
         let readable = (try? await asset.load(.isReadable)) ?? false
         let video = readable ? ((try? await asset.loadTracks(withMediaType: .video)) ?? []) : []
         guard !video.isEmpty else {
-            try ffmpeg(["-i", url.path, "-map", "0:V", "-map", "0:a?", "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p",
+            // The bundled ffmpeg has no libx264; the encoder of macOS takes its place at a similar quality.
+            let encoder = HelperTools.ffmpeg(with: ["libx264"]) != nil
+                ? ["libx264", "-crf", "18"] : ["h264_videotoolbox", "-q:v", "75", "-allow_sw", "1"]
+            try ffmpeg(["-i", url.path, "-map", "0:V", "-map", "0:a?", "-c:v"] + encoder + ["-pix_fmt", "yuv420p",
                         "-c:a", "aac", "-b:a", "256k"] + (strip ? ["-map_metadata", "-1"] : []) + ["-movflags", "+faststart", staged.path],
-                       needed: "reading .\(url.pathExtension) video")
+                       encoders: [encoder[0]], needed: "reading .\(url.pathExtension) video")
             return
         }
         let source: AVAsset = strip ? try await composition(of: asset, types: [.video, .audio]) : asset
@@ -259,7 +260,7 @@ public struct MediaProcessor: Sendable {
             }
         }
         // ffmpeg keeps titles and artists; afconvert is part of macOS but drops them.
-        if ToolRunner.ffmpeg != nil {
+        if HelperTools.ffmpeg() != nil {
             try await exportWithFFmpeg(from: url, to: staged, format: format, strip: strip)
             return
         }
@@ -296,11 +297,21 @@ public struct MediaProcessor: Sendable {
     private static func exportWithFFmpeg(from url: URL, to staged: URL, format: String, strip: Bool) async throws {
         let audioOnly = ["-map", "0:a:0", "-vn"]
         let video = ["-map", "0:V", "-map", "0:a?"]
+        var encoders = HelperTools.requiredEncoders[format] ?? []
         let arguments: [String]
         switch format {
+        case "ogg" where HelperTools.ffmpeg(with: ["libvorbis"]) != nil:
+            encoders = ["libvorbis"]
+            arguments = audioOnly + ["-c:a", "libvorbis", "-q:a", "7"]
+        case "ogg", "opus":
+            // Without libvorbis an .ogg file holds Opus: ffmpeg's own Vorbis encoder damages stereo sound.
+            guard HelperTools.ffmpeg(with: ["libopus"]) != nil else {
+                try exportOpusWithMacOS(from: url, to: staged, strip: strip)
+                return
+            }
+            encoders = ["libopus"]
+            arguments = audioOnly + ["-c:a", "libopus", "-b:a", "160k"]
         case "mp3": arguments = audioOnly + ["-c:a", "libmp3lame", "-q:a", "0"]
-        case "ogg": arguments = audioOnly + ["-c:a", "libvorbis", "-q:a", "7"]
-        case "opus": arguments = audioOnly + ["-c:a", "libopus", "-b:a", "160k"]
         case "wma": arguments = audioOnly + ["-c:a", "wmav2", "-b:a", "256k"]
         case "m4a", "aac": arguments = audioOnly + ["-c:a", "aac", "-b:a", "256k"]
         case "flac": arguments = audioOnly + ["-c:a", "flac"]
@@ -316,21 +327,43 @@ public struct MediaProcessor: Sendable {
         default: throw SafeOutput.failure("Cannot convert media to .\(format)")
         }
         try ffmpeg(["-i", url.path] + arguments + (strip ? ["-map_metadata", "-1", "-map_chapters", "-1"] : []) + [staged.path],
-                   needed: "creating .\(format) files")
+                   encoders: encoders, needed: "creating .\(format) files")
+    }
+
+    /// macOS encodes Opus but cannot store it with tags, so ffmpeg only decodes and repacks here.
+    private static func exportOpusWithMacOS(from url: URL, to staged: URL, strip: Bool) throws {
+        let purpose = "creating .\(staged.pathExtension) files"
+        let folder = staged.deletingLastPathComponent()
+        let sound = folder.appendingPathComponent("sound.caf"), encoded = folder.appendingPathComponent("sound.mp4")
+        try ffmpeg(["-i", url.path, "-map", "0:a:0", "-vn", "-c:a", "pcm_s24le", sound.path], needed: purpose)
+        guard try AVAudioFile(forReading: sound).fileFormat.channelCount <= 2 else {
+            throw SafeOutput.failure("Surround sound as .\(staged.pathExtension) needs an ffmpeg with libopus (brew install ffmpeg)")
+        }
+        try ToolRunner.check("/usr/bin/afconvert", ["-f", "mp4f", "-d", "opus@48000", "-b", "160000", sound.path, encoded.path])
+        // Ogg files keep their tags on the sound track, other files on the file itself.
+        let tags = strip ? ["-map_metadata", "-1", "-map_chapters", "-1"] : ["-map_metadata", "1", "-map_metadata:s:a:0", "1:s:a:0"]
+        try ffmpeg(["-i", encoded.path, "-i", url.path, "-map", "0:a:0"] + tags + ["-c", "copy", staged.path], needed: purpose)
     }
 
     /// Paths are absolute, so a leading dash or a colon in a file name is never read as an option or protocol.
-    private static func ffmpeg(_ arguments: [String], needed purpose: String) throws {
-        guard let tool = ToolRunner.ffmpeg else {
-            throw SafeOutput.failure("No working ffmpeg was found, which is needed for \(purpose). Install it with: brew install ffmpeg")
+    private static func ffmpeg(_ arguments: [String], encoders: Set<String> = [], needed purpose: String) throws {
+        guard let tool = HelperTools.ffmpeg(with: encoders) else {
+            let reason = HelperTools.explain("ffmpeg", encoders, HelperTools.ffmpeg.problems, install: "ffmpeg")
+            throw SafeOutput.failure("ffmpeg is needed for \(purpose). \(reason)")
         }
-        try ToolRunner.check(tool, ["-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file", "-y"] + arguments)
+        try ToolRunner.check(tool.path, ["-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file", "-y"] + arguments)
     }
 
     /// Ten frames per second (fewer for long clips, at most 600 frames), at most 800 pixels wide or
     /// high, with the playing time of the video.
     private static func videoToGIF(from url: URL, to staged: URL) async throws {
-        let asset = AVURLAsset(url: url)
+        var asset = AVURLAsset(url: url)
+        if !((try? await asset.load(.isReadable)) ?? false) {
+            // macOS cannot open MKV, WebM or WMV, so ffmpeg makes a file it can read first.
+            let readable = staged.deletingLastPathComponent().appendingPathComponent("video.mp4")
+            try await exportVideo(from: url, to: readable, strip: true)
+            asset = AVURLAsset(url: readable)
+        }
         let duration = try await asset.load(.duration).seconds
         guard duration > 0 else { throw SafeOutput.failure("\(url.lastPathComponent) has no playable video") }
         let generator = AVAssetImageGenerator(asset: asset)

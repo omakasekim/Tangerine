@@ -124,7 +124,7 @@ public struct ImageProcessor: Sendable {
             let image = try SourceImage(url: url)
             let ext = url.pathExtension.lowercased()
             // PSD, RAW and similar can be read but not written, so the copy is a PNG and is named so.
-            let format = type(for: ext) != nil && (ext != "webp" || canWriteWebP) ? ext : "png"
+            let format = type(for: ext) != nil && HelperTools.reasonUnavailable(ext) == nil ? ext : "png"
             let outputURL = try PathGuard.safeDestinationURL(
                 for: url, newExtension: format, outputDirectory: outputDirectory, suffix: suffix, overwrite: true
             )
@@ -271,14 +271,10 @@ public struct ImageProcessor: Sendable {
         }
     }
 
-    static var canWriteWebP: Bool { ToolRunner.cwebp != nil }
-
     private static func requireWritable(_ format: String) throws {
         if format == "pdf" { return }
         guard type(for: format) != nil else { throw SafeOutput.failure("Cannot write .\(format) images") }
-        if format == "webp", !canWriteWebP {
-            throw SafeOutput.failure("macOS cannot write WebP. Install the cwebp tool (brew install webp) to enable it.")
-        }
+        if let reason = HelperTools.reasonUnavailable(format) { throw SafeOutput.failure(reason) }
     }
 
     private static func encode(
@@ -295,15 +291,26 @@ public struct ImageProcessor: Sendable {
             return (try transform?(upright) ?? upright, index)
         }
         if format == "webp" {
-            // cwebp reads PNG; frames beyond the first are not supported by it.
-            guard frames.count == 1 else {
+            guard let picture = frames.first?.0, frames.count == 1 else {
                 throw SafeOutput.failure("Animated images cannot be written as WebP")
             }
-            let png = staged.deletingLastPathComponent().appendingPathComponent("input.png")
-            try write(frames, of: image, to: png, format: "png", quality: 1, stripMetadata: stripMetadata)
-            var arguments = ["-quiet", "-metadata", stripMetadata ? "icc" : "all", "-q", String(Int(quality * 100))]
+            guard let tool = HelperTools.cwebp.tools.first else { return try requireWritable(format) }
+            let folder = staged.deletingLastPathComponent()
+            var details: (exif: Data?, xmp: Data?)
+            if !stripMetadata {
+                // ImageIO turns the metadata into EXIF and XMP blocks when it writes a PNG.
+                let png = folder.appendingPathComponent("metadata.png")
+                try write(frames, of: image, to: png, format: "png", quality: 1, stripMetadata: false)
+                details = WebPFile.metadata(inPNG: try Data(contentsOf: png, options: .mappedIfSafe))
+            }
+            let input = folder.appendingPathComponent("input.pam")
+            let (pam, profile) = try WebPFile.pixels(of: picture)
+            try pam.write(to: input)
+            var arguments = ["-quiet", "-metadata", "none", "-q", String(Int(quality * 100))]
             if quality >= 1 { arguments.append("-lossless") }
-            try ToolRunner.check(ToolRunner.cwebp ?? "", arguments + [png.path, "-o", staged.path])
+            try ToolRunner.check(tool.path, arguments + [input.path, "-o", staged.path])
+            try WebPFile.adding(profile: profile, exif: details.exif, xmp: details.xmp, to: try Data(contentsOf: staged),
+                                width: picture.width, height: picture.height).write(to: staged)
             return
         }
         try write(frames, of: image, to: staged, format: format, quality: quality, stripMetadata: stripMetadata)

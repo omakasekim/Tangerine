@@ -344,10 +344,6 @@ final class DataSafetyTests: XCTestCase {
         ]
         for (format, starts) in magic {
             let report = await convert(file("tone.wav"), to: format)
-            guard report.succeededCount == 1 else {
-                XCTAssertTrue(report.results[0].error?.contains("ffmpeg") == true, "\(format): \(report.results[0].error ?? "")")
-                continue
-            }
             let head = try Fixtures.start(try output(report), 4)
             XCTAssertTrue(starts.contains { head.starts(with: $0 == "\u{FF}" ? Data([0xFF]) : Data($0.utf8)) }, "\(format) starts with \(Array(head))")
         }

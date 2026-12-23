@@ -4,6 +4,7 @@ import AppKit
 public struct SettingsView: View {
     @ObservedObject var store = SettingsStore.shared
     @State private var hasAccessibilityPermission: Bool = AXIsProcessTrusted()
+    @State private var unavailableFormats: String?
 
     public var body: some View {
         TabView {
@@ -117,8 +118,24 @@ public struct SettingsView: View {
             Section("Destination") {
                 Toggle("Save converted files right beside the original", isOn: $store.saveBesideOriginal)
             }
+
+            if let unavailableFormats {
+                Section("Not Available on This Mac") {
+                    Text(unavailableFormats)
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color.secondary)
+                        .textSelection(.enabled)
+                }
+            }
         }
         .formStyle(.grouped)
+        .task {
+            // Starts the helpers once, so it must not hold up the window.
+            unavailableFormats = await Task.detached {
+                let lines = HelperTools.unavailableFormats.map { "\($0.format): \($0.reason)" } + HelperTools.problems
+                return lines.isEmpty ? nil : lines.joined(separator: "\n")
+            }.value
+        }
     }
 
     private var watchFoldersTab: some View {

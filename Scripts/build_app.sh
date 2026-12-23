@@ -98,7 +98,8 @@ chmod -R +rx "$RESOURCES_DIR/Tools" 2>/dev/null || true
 chmod -R +rx "$RESOURCES_DIR/ExifTool" 2>/dev/null || true
 
 echo "🔏 Signing application with stable identifier requirement..."
-codesign --force --deep --sign - --requirements '=designated => identifier "com.tangerine.app"' "$APP_NAME"
+# This build is not sandboxed. For a sandboxed one, set APP_ENTITLEMENTS to its entitlements file.
+./Scripts/sign_app.sh "$APP_NAME" ${APP_ENTITLEMENTS:+"$APP_ENTITLEMENTS"}
 
 echo "✨ Successfully built $APP_NAME!"
 ls -ld "$APP_NAME"

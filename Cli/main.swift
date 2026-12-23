@@ -10,6 +10,10 @@ struct FormatCategoryEntry: Codable, Sendable {
 struct FormatsReport: Codable, Sendable {
     let version: String
     let categories: [FormatCategoryEntry]
+    /// Formats that cannot be written on this Mac, with the reason.
+    let unavailable: [String: String]
+    /// Helpers that are present but do not start.
+    let helperProblems: [String]
 }
 
 struct FileInspectionEntry: Codable, Sendable {
@@ -119,13 +123,24 @@ func runFormats(jsonMode: Bool) {
             targets: ConversionMatrix.validTargets(for: category)
         )
     }
+    let unavailable = HelperTools.unavailableFormats
     if jsonMode {
-        emitJSON(FormatsReport(version: TangerineVersion.current, categories: entries))
+        emitJSON(FormatsReport(version: TangerineVersion.current, categories: entries,
+                               unavailable: Dictionary(uniqueKeysWithValues: unavailable.map { ($0.format, $0.reason) }),
+                               helperProblems: HelperTools.problems))
     } else {
         print("Supported Formats by Category (v\(TangerineVersion.current)):")
         print("---------------------------------------------")
         for entry in entries {
             print("* \(entry.category): \(entry.targets.joined(separator: ", "))")
+        }
+        if !unavailable.isEmpty {
+            print("\nNot available on this Mac:")
+            unavailable.forEach { print("* \($0.format): \($0.reason)") }
+        }
+        if !HelperTools.problems.isEmpty {
+            print("\nHelpers that do not start:")
+            HelperTools.problems.forEach { print("* \($0)") }
         }
     }
 }

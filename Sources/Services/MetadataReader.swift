@@ -126,15 +126,7 @@ public struct MetadataReader: Sendable {
     }
 
     private static func findExifToolScript() -> URL? {
-        if let script = Bundle.main.url(forResource: "tangerine_metadata", withExtension: "pl", subdirectory: "ExifTool") {
-            return script
-        }
-        // Running from a source checkout: next to this package, never from the current folder of the
-        // caller, which could hold somebody else's script.
-        let package = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let local = package.appendingPathComponent("Resources/ExifTool/tangerine_metadata.pl")
-        return FileManager.default.fileExists(atPath: local.path) ? local : nil
+        HelperTools.bundledResource("ExifTool/tangerine_metadata.pl")
     }
 
     /// Removes all metadata with the bundled ExifTool bridge, which leaves the encoded picture
