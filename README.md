@@ -7,7 +7,7 @@
 ## Features
 
 * **Instant Radial Wheel**: Hold a modifier key while dragging files in Finder to summon an interactive radial wheel around your mouse cursor.
-  * **`Shift`**: **Format Conversions** (PNG, JPG, HEIC, AVIF, TIFF, PDF, MP4, ICO, ICNS, CSV, TSV, JSON, JSONL, YAML, SVG, etc.; WebP, MP3 and some others need a helper, see [Formats](#formats))
+  * **`Shift`**: **Format Conversions** (PNG, JPG, HEIC, AVIF, TIFF, PDF, MP4, ICO, ICNS, CSV, TSV, JSON, JSONL, YAML, WebP, MP3, SVG, etc.; see [Formats](#formats))
   * **`Command`**: **File Tools** (Compress, Metadata, Crop, Annotate, Redact, Mute, Trim, Snapshot, Split, Merge, Extract)
   * **`Control`**: **File Actions** (AirDrop, Floating Shelf, Copy, Move, Copy Path, Terminal)
 * **Two-Sided Donut (Flip Side)**: Press `Tab` or use mouse scroll wheel to flip the radial wheel between Side 1 (primary formats) and Side 2 (tools and actions) on the fly.
@@ -39,20 +39,22 @@
 
 | From | To |
 | --- | --- |
-| Images (also PSD, RAW, JPEG 2000 and others macOS reads) | JPG, PNG, HEIC, TIFF, AVIF, BMP, PDF, ICO, ICNS, WebP (1) |
-| Video | MP4, MOV, GIF (up to 800 px, 10 frames per second), MKV, WebM, AVI, WMV, MP3 (2) |
-| Audio | M4A, WAV, FLAC, AIFF, AAC, MP3, OGG, Opus, WMA (2) |
-| PDF | JPG, PNG, TIFF as displayed; DOCX, RTF, EPUB, TXT, MD, HTML as text only (scans are read with on-device text recognition) |
+| Images (also PSD, RAW, JPEG 2000 and others macOS reads) | JPG, PNG, HEIC, TIFF, AVIF, BMP, PDF, ICO, ICNS, WebP |
+| Video | MP4, MOV, GIF (up to 800 px, 10 frames per second), MKV, AVI, WMV, MP3, WebM (1) |
+| Audio | M4A, WAV, FLAC, AIFF, AAC, MP3, WMA, OGG (2), Opus |
+| PDF | JPG, PNG, TIFF as displayed; DOCX, EPUB, TXT, MD, HTML as text only (scans are read with on-device text recognition) |
 | TXT, MD, HTML, RTF, DOCX, DOC, ODT, EPUB | PDF, DOCX, HTML, TXT, MD, EPUB, RTF |
 | CSV, TSV, JSON, JSONL, YAML | each other, and PDF as plain text |
 | SRT, VTT, ASS, SSA | SRT, VTT, TXT |
 | SVG | PDF, PNG |
 | DXF (lines, circles, arcs, light polylines and text; other entities are not drawn) | SVG, PDF, PNG |
-| Folders, and ZIP, TAR, GZ, BZ2, XZ, 7Z, RAR, ISO, CAB | ZIP, TAR, TAR.GZ (archives are repacked) |
-| Everything else | ZIP |
+| ZIP, TAR, GZ, BZ2, XZ, 7Z, RAR, ISO, CAB | ZIP, TAR, TAR.GZ (archives are repacked) |
+| Folders and everything else | ZIP |
 
-1. macOS cannot write WebP. Tangerine uses `cwebp` if it is installed (`brew install webp`).
-2. MKV, WebM, AVI, WMV, MP3, OGG, Opus and WMA, and reading files macOS cannot open, need `ffmpeg` (`brew install ffmpeg`). The copies in `Resources/Tools` are signed for a sandboxed app and do not start outside one. The wheel hides formats that are not available; the command line explains what is missing.
+1. WebM needs an `ffmpeg` with VP9, which the bundled copy does not have: `brew install ffmpeg`.
+2. `.ogg` files hold Vorbis if an installed `ffmpeg` has libvorbis, and Opus otherwise. Opus with more than two channels needs an `ffmpeg` with libopus (`brew install ffmpeg`).
+
+Tangerine brings its own `ffmpeg` and `cwebp` for the formats macOS cannot write or read. They run on Apple silicon; on an Intel Mac install them with `brew install ffmpeg webp`. The wheel hides formats that are not available. **Settings > Formats** and `tangerine-cli formats` list them with the reason, including a helper that does not start.
 
 YAML with anchors, tags or several documents is refused instead of being read incompletely.
 
@@ -141,6 +143,8 @@ python3 Scripts/verify_pipeline.py
 ```bash
 ./Scripts/build_app.sh
 ```
+
+The build is not sandboxed. `Scripts/sign_app.sh` signs the bundled `ffmpeg` and `cwebp` to match and checks that they start. For a sandboxed build, set `APP_ENTITLEMENTS` to the entitlements file of the app; the helpers then get the entitlements a sandboxed app needs.
 
 ---
 

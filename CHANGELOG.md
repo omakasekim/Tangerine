@@ -20,6 +20,11 @@ All notable changes to Tangerine are documented in this file.
 - An output folder that did not exist yet was refused below `/private`, `/tmp` and `/var`.
 - Media tools ignored the output folder. The command line changed the settings and watch rules of the app, and skipped unknown options and files starting with a dash without a word.
 
+### Fixed: bundled helpers
+- The bundled `ffmpeg` and `cwebp` stopped at launch (signal 5): they were signed for a sandboxed app, which Tangerine is not. They are signed without those entitlements now, and the build signs them for what the app is and checks that they start. MP3, WMA, OGG, Opus, MKV, AVI, WMV and WebP work without Homebrew.
+- WebP works with a `cwebp` built without PNG support, such as the bundled one. OGG failed with an `ffmpeg` without libvorbis. MKV, WebM and WMV videos can become GIFs.
+- A helper that cannot start is reported with its path and signal instead of being skipped silently.
+
 ### Security
 - A TAR link whose name contains ` -> ` could hide a target outside the folder, and archive listings that were not UTF-8 counted as empty and safe. HTML files no longer load remote content.
 
@@ -28,7 +33,8 @@ All notable changes to Tangerine are documented in this file.
 
 ### Changed
 - Tools and formats that never worked are gone from the menus: speed, split, crop and redact for video; normalize, visualize, channels and bleep; organize; and conversions of fonts, 3D models, maps, slides and Excel files, which can be packed as ZIP.
-- WebP needs `cwebp`; MP3, OGG, Opus, WMA, MKV, WebM, AVI and WMV need `ffmpeg`.
+- WebM needs an installed `ffmpeg` (`brew install ffmpeg`); the bundled one has no VP9 encoder. `.ogg` files hold Opus when no `ffmpeg` with libvorbis is installed.
+- `tangerine-cli formats` and Settings > Formats list what is not available on this Mac and why.
 
 ### Tests
 - The suites no longer show the wheel, play a sound or clear the conversion history of the person running them.
