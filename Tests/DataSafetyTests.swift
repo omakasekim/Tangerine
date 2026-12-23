@@ -84,6 +84,48 @@ final class DataSafetyTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: file("photo.png"), encoding: .utf8), "earlier result")
     }
 
+    func testCutOffPicturesAreNeverConverted() async throws {
+        for (type, ext, target) in [(UTType.png, "png", "jpg"), (UTType.jpeg, "jpg", "png"), (UTType.bmp, "bmp", "png"), (UTType.gif, "gif", "png")] {
+            let whole = file("whole.\(ext)")
+            try Fixtures.write([Fixtures.picture()], to: whole, type: type)
+            let bytes = try Data(contentsOf: whole)
+            for missing in [2, 12, 13, bytes.count / 4] {
+                let cut = file("cut\(missing)-\(ext).\(ext)")
+                try bytes.prefix(bytes.count - missing).write(to: cut)
+                let report = await convert(cut, to: target)
+                XCTAssertEqual(report.succeededCount, 0, "\(ext): \(missing) missing bytes were not noticed")
+                XCTAssertFalse(FileManager.default.fileExists(atPath: file("cut\(missing)-\(ext).\(target)").path))
+            }
+            // Some phones append data after the picture.
+            let longer = file("longer-\(ext).\(ext)")
+            try (bytes + Data("more".utf8)).write(to: longer)
+            for good in [whole, longer] {
+                let report = await convert(good, to: target)
+                XCTAssertEqual(report.succeededCount, 1, report.results[0].error ?? "")
+            }
+        }
+    }
+
+    func testJPEGWithFullColourResolutionIsNotTakenForDamaged() async throws {
+        // ImageIO reports "unexpected end of file" for this intact 4:4:4 photo written by ffmpeg.
+        let photo = file("full.jpg")
+        let bytes = Data(base64Encoded: """
+            /9j/4AAQSkZJRgABAgAAAQABAAD/2wBDAAgQEBMQExYWFhYWFhoYGhsbGxoaGhobGxsdHR0iIiIdHR0bGx0dICAiIiUmJSMjIiMmJigoKDAwLi44ODpFRVP/\
+            xACKAAACAwEBAAAAAAAAAAAAAAAABQYEBwIDAQACAwEBAQAAAAAAAAAAAAAGAAUEBwECAxAAAQMCAgkFAQEAAAAAAAAAARICEQMAIRRRBDFBE2EyBTMjIoFx\
+            sVJDEQABAwEHAQcEAwEBAAAAAAABAhEAA0ExEgQhE3EigVFhwTIUUqEVBTTCQpHhI//AABEIACAAMAMBEgACEgADEgD/2gAMAwEAAhEDEQA/AMuJrvquZT3B\
+            R6QAAJJLnYAcybb0iHZumlbncFwpzBqNplTwDpTox0CzTPZ5WXWsbgCWbTW+ZIvF/wCKnLJdzfJxZqFSkp7oS5pt6sG1IDC6Wsz3BaFYpXspJTEqVCU85jdb\
+            VTMrl0ep18CSpHFWif6Ru6uV/I0ssQVNeT9ZSZW9uP0/JvKY79rRjbb1d79L++H+JHttlhuP6H8flO3937nTMOrRgCPZRIIO8EMgj6uhWKRqzBFN7XOdBPjU\
+            8FqidA2zjpFqMnlSQQm0W+M+9MOpZOoJDWPI1WNGh7pfqFk0kjpUl3F7TPKTa1ZyWYkAuPSAANpJMADmTcj1ZyxrtNya1R72PS0xxhTqF1RBAG0YiMY2C9fV\
+            +Tq0UDFUADCx4E10kKyyw6UIBxG9n8LZAopFaukavJmkXTVSepSmYXPPRevLROKV/wCaURKl9KecxuuRqZlMuj1PJl1FSOKtCtqkbuvlZB9zOHFuaca/5AHC\
+            v3W+52/m38ZOe4zTYcX9W+k9ONrA3U13/ZTqdx7hSMOqRIBHtpEEHYQQ0gj6viuUjVWNik9rnuS4zw1vBYonQMTOOkWZozJqB0qg7RDqrrPUlTMbn7LJjlT8\
+            bRQo4qZck2wzzCmTQQGStOJxez+Mh+s+V3x+CzWfK74/Bful6BGl6BDLP/sVOPKOf/YqceU9LL8xmYaveb5y3tjOy6lo5nbRzJ6Mh1lntg4jYOJXnIzsupp3\
+            Cdk9Z2Rs7IysurGA5vPMbTzP/9k=
+            """)!
+        try bytes.write(to: photo)
+        let report = await convert(photo, to: "png")
+        XCTAssertEqual(report.succeededCount, 1, report.results[0].error ?? "")
+    }
+
     func testNewOutputFolderBehindALinkIsAccepted() async throws {
         let photo = file("photo.png")
         try Fixtures.write([Fixtures.picture()], to: photo, type: .png)

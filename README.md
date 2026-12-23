@@ -60,6 +60,13 @@ YAML with anchors, tags or several documents is refused instead of being read in
 
 ---
 
+## What's New in 0.5.0
+
+* **No lost files**: watch folders moved an original to the Trash even when its conversion had failed. Results are now saved in one step, and an original only moves after that.
+* **Damaged files are refused**: cut off PNG, JPG, BMP and GIF files, locked PDFs and unreadable documents used to count as converted.
+* **Real formats**: MP3, WAV, FLAC, OGG, MKV and other targets were MP4 data under another name. The bundled `ffmpeg` and `cwebp` start again, so most formats work without Homebrew.
+* **Redaction and metadata**: redaction boxes cover the marked area, and Strip Metadata works for PDF, video and audio.
+
 ## What's New in 0.4.0
 
 * **TAR hard link check from the archive root**: a hard link's target names another member, and `tar` resolves it from the archive root. `PathGuard` used to resolve it from the hard link's own folder, so `a/b/h link to ../secret.txt` passed. Hard link targets are now resolved from the root with the same escape checks, and a hard link that reaches through another link member is rejected.

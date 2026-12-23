@@ -52,11 +52,13 @@ public enum HelperTools {
         return (["No working \(wanted) was found. Install it with: brew install \(install)"] + problems).joined(separator: ". ")
     }
 
-    static func find(_ name: String, in paths: [String]) -> Lookup {
+    /// macOS checks a program before its first start, and that check can stall. `timeLimit` keeps the app from waiting forever.
+    static func find(_ name: String, in paths: [String], timeLimit: TimeInterval = 30) -> Lookup {
         var result = Lookup()
         for path in paths where FileManager.default.fileExists(atPath: path) {
             do {
-                let answer = try ToolRunner.run(path, name == "ffmpeg" ? ["-hide_banner", "-encoders"] : ["-version"])
+                let answer = try ToolRunner.run(path, name == "ffmpeg" ? ["-hide_banner", "-encoders"] : ["-version"],
+                                                timeLimit: timeLimit)
                 guard answer.status == 0 else {
                     result.problems.append("\(path) does not start (\(answer.ending))")
                     continue

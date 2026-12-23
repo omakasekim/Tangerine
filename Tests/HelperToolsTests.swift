@@ -54,6 +54,17 @@ final class HelperToolsTests: XCTestCase {
     }
 
     /// Helpers are signed for what the app really is, checked on copies in a temporary folder.
+    func testHelperThatNeverAnswersIsReportedInsteadOfWaitedFor() throws {
+        let stuck = file("ffmpeg")
+        try "#!/bin/sh\nexec /bin/sleep 60\n".write(to: stuck, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stuck.path)
+        let start = Date()
+        let lookup = HelperTools.find("ffmpeg", in: [stuck.path], timeLimit: 1)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 20)
+        XCTAssertTrue(lookup.tools.isEmpty)
+        XCTAssertTrue(lookup.problems.first?.contains("no answer within 1 seconds") == true, "\(lookup.problems)")
+    }
+
     func testSigningFollowsTheSandboxOfTheApp() throws {
         #if arch(arm64)
         let script = resources.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Scripts/sign_app.sh").path
@@ -68,6 +79,8 @@ final class HelperToolsTests: XCTestCase {
                 try FileManager.default.copyItem(at: resources.appendingPathComponent(name), to: tools.appendingPathComponent(name))
             }
             try FileManager.default.copyItem(atPath: "/usr/bin/true", toPath: app.appendingPathComponent("Contents/MacOS/Sample").path)
+            // The real app carries a second program, which must not get the requirement of the app.
+            if sandboxed { try FileManager.default.copyItem(atPath: "/usr/bin/true", toPath: app.appendingPathComponent("Contents/MacOS/tangerine-cli").path) }
             try PropertyListSerialization.data(fromPropertyList: ["CFBundleExecutable": "Sample", "CFBundleIdentifier": "com.tangerine.app"],
                                                format: .xml, options: 0).write(to: app.appendingPathComponent("Contents/Info.plist"))
             let result = try ToolRunner.run("/bin/bash", [script, app.path] + (sandboxed ? [sandbox.path] : []))

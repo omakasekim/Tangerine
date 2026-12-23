@@ -2,7 +2,7 @@
 
 All notable changes to Tangerine are documented in this file.
 
-## [Unreleased]
+## [0.5.0] - 2026-12-24
 
 ### Fixed: lost or damaged files
 - Watch folders with "move originals" put the original in the Trash even when its conversion had failed. It now moves only after every result was saved.
@@ -11,6 +11,7 @@ All notable changes to Tangerine are documented in this file.
 - Failures were shown as success: damaged and cut off images, locked PDFs, unreadable documents (blank PDF), unreadable merge inputs (crash), empty drawings (a placeholder picture), and tools that did nothing.
 
 ### Fixed: wrong or degraded results
+- Cut off PNG, JPG, BMP and GIF files are recognised by their own structure. macOS reports many of them as complete, and some intact JPGs with full colour resolution (4:4:4) as damaged.
 - Photos lost their rotation, date, camera data and location; transparency turned black in JPG; multi-page TIFFs lost all pages but the first; large images were cut off in PDFs; ICO and ICNS failed for most sizes; PSD and similar were saved as PNG under the wrong extension.
 - Strip Metadata did nothing for PDF, video and audio, and lost the rotation of photos. It now covers all of them and checks images and PDFs.
 - MP3, WAV, FLAC, OGG, Opus, AIFF, WMA, AAC, MKV, WebM, AVI and WMV files were MP4 data under another name. They are now real. Surround channels and 24-bit sound are kept, MOV and MP4 are repacked without quality loss, muted videos keep their rotation, compressed videos keep their size, and GIFs play at the right speed.
@@ -24,7 +25,8 @@ All notable changes to Tangerine are documented in this file.
 ### Fixed: bundled helpers
 - The bundled `ffmpeg` and `cwebp` stopped at launch (signal 5): they were signed for a sandboxed app, which Tangerine is not. They are signed without those entitlements now, and the build signs them for what the app is and checks that they start. MP3, WMA, OGG, Opus, MKV, AVI, WMV and WebP work without Homebrew.
 - WebP works with a `cwebp` built without PNG support, such as the bundled one. OGG failed with an `ffmpeg` without libvorbis. MKV, WebM and WMV videos can become GIFs.
-- A helper that cannot start is reported with its path and signal instead of being skipped silently.
+- A helper that cannot start is reported with its path and signal instead of being skipped silently, and one that does not answer within 30 seconds no longer holds up the app.
+- `build_app.sh` could produce an app with an invalid signature: the command line tool inside carried the requirement of the app. It is signed separately now, and the script checks the result.
 
 ### Security
 - A TAR link whose name contains ` -> ` could hide a target outside the folder, and archive listings that were not UTF-8 counted as empty and safe. HTML files no longer load remote content.

@@ -147,6 +147,9 @@ public struct ImageProcessor: Sendable {
             guard let source = CGImageSourceCreateWithURL(url as CFURL, nil), CGImageSourceGetCount(source) > 0 else {
                 throw SafeOutput.failure("\(url.lastPathComponent) is not a readable image")
             }
+            guard !ImageProcessor.isCutOff(url) else {
+                throw SafeOutput.failure("\(url.lastPathComponent) is damaged or incomplete, so it was not converted")
+            }
             self.url = url
             self.source = source
             self.count = CGImageSourceGetCount(source)
@@ -180,14 +183,94 @@ public struct ImageProcessor: Sendable {
             guard let image = CGImageSourceCreateImageAtIndex(source, index, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) else {
                 throw SafeOutput.failure("\(name) is damaged or not a supported image")
             }
-            // ImageIO fills the missing part of a cut off file with grey instead of failing.
+            // ImageIO fills the missing part of a cut off file with grey instead of failing. Its status is
+            // wrong for JPEG, which `isCutOff` has checked already.
             let status = CGImageSourceGetStatusAtIndex(source, index)
-            guard status == .statusComplete else {
+            guard status == .statusComplete || typeIdentifier == UTType.jpeg.identifier else {
                 throw SafeOutput.failure("\(name) is damaged or incomplete, so it was not converted")
             }
             let orientation = properties(at: index)[kCGImagePropertyOrientation] as? UInt32 ?? 1
             return orientation == 1 ? image : try ImageProcessor.redraw(image, orientation: orientation)
         }
+    }
+
+    /// Whether a PNG, JPEG, BMP or GIF ends before its picture does. ImageIO is no help here: it reports cut
+    /// off files of these kinds as complete, and intact JPEGs with full colour resolution as incomplete.
+    static func isCutOff(_ url: URL) -> Bool {
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return false }
+        return data.withUnsafeBytes { bytes in
+            if bytes.starts(with: [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) { return !reachesEndOfPNG(bytes) }
+            if bytes.starts(with: [0xFF, 0xD8, 0xFF]) { return !reachesEndOfJPEG(bytes) }
+            if bytes.starts(with: Array("BM".utf8)) { return !holdsAllRowsOfBMP(bytes) }
+            if bytes.starts(with: Array("GIF8".utf8)) { return !reachesEndOfGIF(bytes) }
+            return false
+        }
+    }
+
+    private static func reachesEndOfPNG(_ bytes: UnsafeRawBufferPointer) -> Bool {
+        var position = 8
+        // Each chunk: length (4), name (4), content, checksum (4).
+        while position + 12 <= bytes.count {
+            let length = bytes[position..<position + 4].reduce(0) { $0 << 8 | Int($1) }
+            guard length <= bytes.count - position - 12 else { return false }
+            if bytes[position + 4..<position + 8].elementsEqual("IEND".utf8) { return true }
+            position += 12 + length
+        }
+        return false
+    }
+
+    private static func reachesEndOfJPEG(_ bytes: UnsafeRawBufferPointer) -> Bool {
+        var position = 2
+        while position + 1 < bytes.count {
+            // Picture data runs up to the next FF that is not followed by 00 (a stuffed byte).
+            guard bytes[position] == 0xFF else { position += 1; continue }
+            switch bytes[position + 1] {
+            case 0xD9: return true
+            case 0xFF: position += 1
+            case 0x00, 0x01, 0xD0...0xD8: position += 2
+            default:
+                // A segment with its own length, such as a table or the camera data with its thumbnail.
+                guard position + 3 < bytes.count else { return false }
+                position += 2 + max(2, Int(bytes[position + 2]) << 8 | Int(bytes[position + 3]))
+            }
+        }
+        return false
+    }
+
+    private static func reachesEndOfGIF(_ bytes: UnsafeRawBufferPointer) -> Bool {
+        guard bytes.count >= 13 else { return false }
+        func colours(_ flags: UInt8) -> Int { flags & 0x80 == 0 ? 0 : 3 << (Int(flags & 7) + 1) }
+        var position = 13 + colours(bytes[10])
+        while position < bytes.count {
+            switch bytes[position] {
+            case 0x3B: return true
+            case 0x21: position += 2
+            case 0x2C:
+                guard position + 9 < bytes.count else { return false }
+                position += 11 + colours(bytes[position + 9])
+            default: return true // not a block GIF knows: left to ImageIO
+            }
+            // Content in pieces of up to 255 bytes, closed by an empty one.
+            while true {
+                guard position < bytes.count else { return false }
+                let length = Int(bytes[position])
+                position += 1 + length
+                if length == 0 { break }
+            }
+        }
+        // Some programs leave out the closing mark, which costs no picture.
+        return position == bytes.count
+    }
+
+    private static func holdsAllRowsOfBMP(_ bytes: UnsafeRawBufferPointer) -> Bool {
+        guard bytes.count >= 54 else { return false }
+        func number(_ at: Int, _ size: Int) -> Int { (0..<size).reduce(0) { $0 | Int(bytes[at + $1]) << (8 * $1) } }
+        // Sizes of compressed pictures, and those in the oldest header, cannot be worked out this way.
+        guard number(14, 4) >= 40, [0, 3, 6].contains(number(30, 4)) else { return true }
+        let width = Int(Int32(truncatingIfNeeded: number(18, 4))), height = Int(Int32(truncatingIfNeeded: number(22, 4)))
+        let row = (width.magnitude * UInt(number(28, 2)) + 31) / 32 * 4
+        let (size, overflow) = row.multipliedReportingOverflow(by: height.magnitude)
+        return !overflow && size <= UInt(max(0, bytes.count - number(10, 4)))
     }
 
     // MARK: - Drawing

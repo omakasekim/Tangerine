@@ -48,8 +48,8 @@ enum V020TestVerification {
     }
 
     static func verifyVersion() throws {
-        guard TangerineVersion.current == "0.4.0" else {
-            throw NSError(domain: "V020Test", code: 1, userInfo: [NSLocalizedDescriptionKey: "Expected version 0.4.0, got \(TangerineVersion.current)"])
+        guard TangerineVersion.current == "0.5.0" else {
+            throw NSError(domain: "V020Test", code: 1, userInfo: [NSLocalizedDescriptionKey: "Expected version 0.5.0, got \(TangerineVersion.current)"])
         }
     }
 
@@ -349,7 +349,7 @@ enum V020TestVerification {
             stripMetadata: true
         )
         let convertReport = await ConversionEngine.runHeadlessConvert(urls: [pngURL], toExtension: "jpg", options: opts)
-        assert(convertReport.version == "0.4.0")
+        assert(convertReport.version == "0.5.0")
         assert(convertReport.succeededCount == 1)
         assert(convertReport.failedCount == 0)
         assert(convertReport.results.first?.outputs.count == 1)
@@ -382,7 +382,7 @@ enum V020TestVerification {
 
 @Suite("Tangerine v0.2.0 Upgrade Suite")
 struct V020UpgradeSwiftTests {
-    @Test("Version constant matches 0.4.0")
+    @Test("Version constant matches 0.5.0")
     func versionConstant() throws {
         try V020TestVerification.verifyVersion()
     }

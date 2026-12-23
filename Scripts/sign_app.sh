@@ -25,9 +25,14 @@ for TOOL in "$APP/Contents/Resources/Tools/ffmpeg" "$APP/Contents/Resources/Tool
     fi
 done
 
-codesign --force --deep --sign - ${ENTITLEMENTS:+--entitlements "$ENTITLEMENTS"} \
+# The command line tool is signed on its own: "--deep" would give it the requirement of the app below,
+# which its own identifier does not meet, and the check of the app would fail.
+if [ -f "$APP/Contents/MacOS/tangerine-cli" ]; then
+    codesign --force --sign - --identifier com.tangerine.cli "$APP/Contents/MacOS/tangerine-cli"
+fi
+codesign --force --sign - ${ENTITLEMENTS:+--entitlements "$ENTITLEMENTS"} \
     --requirements '=designated => identifier "com.tangerine.app"' "$APP"
-codesign --verify --strict "$APP"
+codesign --verify --deep --strict "$APP"
 
 # An Intel Mac cannot run the Apple silicon helpers; Tangerine says so when they are needed.
 if [ "$SANDBOXED" != true ] && [ "$(uname -m)" = arm64 ]; then

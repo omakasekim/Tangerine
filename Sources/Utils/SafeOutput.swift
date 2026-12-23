@@ -148,7 +148,16 @@ enum ToolRunner {
 
     private final class Box: @unchecked Sendable { var data = Data() }
 
-    static func run(_ executable: String, _ arguments: [String], currentDirectory: URL? = nil, outputFile: URL? = nil) throws -> Result {
+    private final class Flag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = false
+        var isSet: Bool { lock.withLock { value } }
+        func set() { lock.withLock { value = true } }
+    }
+
+    /// With a `timeLimit`, a tool that is still running after that many seconds is stopped and reported.
+    static func run(_ executable: String, _ arguments: [String], currentDirectory: URL? = nil, outputFile: URL? = nil,
+                    timeLimit: TimeInterval? = nil) throws -> Result {
         let process = Process()
         let out = Pipe(), err = Pipe()
         process.executableURL = URL(fileURLWithPath: executable)
@@ -169,6 +178,14 @@ enum ToolRunner {
         process.standardError = err
         try process.run()
 
+        let overdue = Flag()
+        let watch = DispatchWorkItem {
+            overdue.set()
+            kill(process.processIdentifier, SIGKILL)
+        }
+        if let timeLimit { DispatchQueue.global().asyncAfter(deadline: .now() + timeLimit, execute: watch) }
+        defer { watch.cancel() }
+
         let errors = Box()
         let group = DispatchGroup()
         DispatchQueue.global().async(group: group) {
@@ -177,6 +194,9 @@ enum ToolRunner {
         let output = outputFile != nil ? Data() : out.fileHandleForReading.readDataToEndOfFile()
         group.wait()
         process.waitUntilExit()
+        if overdue.isSet, let timeLimit {
+            throw SafeOutput.failure("no answer within \(Int(timeLimit.rounded(.up))) seconds")
+        }
         let text = String(decoding: errors.data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         return Result(status: process.terminationStatus, output: output, errorText: text,
                       signalled: process.terminationReason == .uncaughtSignal)
