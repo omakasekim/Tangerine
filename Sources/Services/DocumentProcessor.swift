@@ -226,16 +226,21 @@ public struct DocumentProcessor: Sendable {
                       let endMs = parseTimestampMillis(parts[2]) else {
                     continue
                 }
-                let rawText = parts[9]
-                    .replacingOccurrences(of: #"\{[^}]*\}"#, with: "", options: .regularExpression)
+                let rawText = withoutASSOverrides(parts[9])
                     .replacingOccurrences(of: "\\N", with: "\n")
                     .replacingOccurrences(of: "\\n", with: "\n")
+                    .replacingOccurrences(of: "\\h", with: "\u{A0}")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 if !rawText.isEmpty {
                     cues.append(SubtitleCue(startMillis: startMs, endMillis: endMs, text: rawText))
                 }
             }
-            if !cues.isEmpty { return cues }
+            // ASS lines may stand in any order; the other formats are read from top to bottom.
+            if !cues.isEmpty {
+                return cues.enumerated()
+                    .sorted { ($0.element.startMillis, $0.offset) < ($1.element.startMillis, $1.offset) }
+                    .map(\.element)
+            }
         }
 
         // SRT / VTT parser
@@ -275,6 +280,67 @@ public struct DocumentProcessor: Sendable {
         return cues
     }
 
+    /// Removes `{...}` blocks, and the shapes that are drawn while `\p1` or higher is switched on.
+    private static func withoutASSOverrides(_ text: String) -> String {
+        var out = ""
+        var rest = text[...]
+        var isDrawing = false
+        while let open = rest.firstIndex(of: "{"), let close = rest[open...].firstIndex(of: "}") {
+            if !isDrawing { out += rest[..<open] }
+            for tag in rest[rest.index(after: open)..<close].split(separator: "\\") where tag.first == "p" {
+                if let level = Int(tag.dropFirst().trimmingCharacters(in: .whitespaces)) { isDrawing = level > 0 }
+            }
+            rest = rest[rest.index(after: close)...]
+        }
+        return isDrawing ? out : out + rest
+    }
+
+    private enum SubtitleStyle { case vtt, srt, plain }
+
+    /// Cue texts as the target format writes them, without cues that hold nothing to read. WebVTT
+    /// stores `&`, `<` and `>` as entities and has tags that SRT lacks; SRT has no escapes at all.
+    private static func cues(_ content: String, from srcExt: String, for style: SubtitleStyle) -> [SubtitleCue] {
+        let isVTT = srcExt.lowercased() == "vtt"
+        if isVTT && style == .vtt { return parseSubtitleCues(content, sourceExtension: srcExt) }
+        return parseSubtitleCues(content, sourceExtension: srcExt).compactMap { cue in
+            var out = ""
+            func add(_ text: Substring) {
+                switch (isVTT, style) {
+                case (true, _): out += decodingEntities(String(text))
+                case (false, .vtt): out += escapingForVTT(String(text))
+                default: out += text
+                }
+            }
+            // Only known tags count in SRT, because "I <3 you" is ordinary text there.
+            let pattern = isVTT ? #"</?[^<>]*>"# : #"(?i)</?(?:[biu]|font(?:\s[^<>]*)?)\s*>|\{\\[^{}]*\}"#
+            var rest = cue.text[...]
+            while let tag = rest.range(of: pattern, options: .regularExpression) {
+                add(rest[..<tag.lowerBound])
+                let name = rest[tag].lowercased().drop { "</".contains($0) }.prefix { $0.isLetter }
+                if style != .plain, ["b", "i", "u"].contains(name) {
+                    out += rest[tag].hasPrefix("</") ? "</\(name)>" : "<\(name)>"
+                }
+                rest = rest[tag.upperBound...]
+            }
+            add(rest)
+            out = out.trimmingCharacters(in: .whitespacesAndNewlines)
+            return out.isEmpty ? nil : SubtitleCue(startMillis: cue.startMillis, endMillis: cue.endMillis, text: out)
+        }
+    }
+
+    /// Entities that are already there stay, since many SRT files carry them by mistake.
+    private static func escapingForVTT(_ text: String) -> String {
+        text.replacingOccurrences(of: #"&(?!(?:amp|lt|gt|nbsp|lrm|rlm);)"#, with: "&amp;", options: .regularExpression)
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+    }
+
+    private static func decodingEntities(_ text: String) -> String {
+        [("&lt;", "<"), ("&gt;", ">"), ("&nbsp;", "\u{A0}"), ("&lrm;", "\u{200E}"), ("&rlm;", "\u{200F}"),
+         ("&quot;", "\""), ("&#39;", "'"), ("&amp;", "&")]
+            .reduce(text) { $0.replacingOccurrences(of: $1.0, with: $1.1) }
+    }
+
     private static func parseTimestampMillis(_ raw: String) -> Int? {
         let trimmed = raw.trimmingCharacters(in: .whitespaces)
         let normalized = trimmed.replacingOccurrences(of: ",", with: ".")
@@ -297,7 +363,9 @@ public struct DocumentProcessor: Sendable {
         }
 
         let secParts = secSub.split(separator: ".")
-        guard let secs = Int(secParts[0]) else { return nil }
+        guard let secs = secParts.first.flatMap({ Int($0) }) else { return nil }
+        // Far beyond any film, and small enough to count in milliseconds.
+        guard [hours, minutes, secs].allSatisfy({ (0...1_000_000).contains($0) }) else { return nil }
         var millis = 0
         if secParts.count > 1 {
             let frac = String(secParts[1])
@@ -323,7 +391,7 @@ public struct DocumentProcessor: Sendable {
     }
 
     private static func convertSubtitleToVTT(_ content: String, sourceExtension: String) -> String {
-        let cues = parseSubtitleCues(content, sourceExtension: sourceExtension)
+        let cues = cues(content, from: sourceExtension, for: .vtt)
         if !cues.isEmpty {
             var out = "WEBVTT\n\n"
             for (idx, cue) in cues.enumerated() {
@@ -337,7 +405,7 @@ public struct DocumentProcessor: Sendable {
     }
 
     private static func convertSubtitleToSRT(_ content: String, sourceExtension: String) -> String {
-        let cues = parseSubtitleCues(content, sourceExtension: sourceExtension)
+        let cues = cues(content, from: sourceExtension, for: .srt)
         if !cues.isEmpty {
             var out = ""
             for (idx, cue) in cues.enumerated() {
@@ -351,7 +419,7 @@ public struct DocumentProcessor: Sendable {
     }
 
     private static func stripSubtitlesToPlain(_ content: String, sourceExtension: String) -> String {
-        let cues = parseSubtitleCues(content, sourceExtension: sourceExtension)
+        let cues = cues(content, from: sourceExtension, for: .plain)
         if !cues.isEmpty {
             return cues.map(\.text).joined(separator: "\n") + "\n"
         }
@@ -389,7 +457,7 @@ public struct DocumentProcessor: Sendable {
             // Table to table: every cell is carried over as it is, whatever the header looks like.
             if normSrc == "csv" || normSrc == "tsv" {
                 let rows = delimitedRows(text, separator: normSrc == "csv" ? "," : "\t")
-                return rows.map { $0.map { escapeDelimitedField($0, separator: separator) }.joined(separator: separator) + "\n" }.joined()
+                return rows.map { delimitedLine($0, separator: separator) + "\n" }.joined()
             }
             guard !parsed.headers.isEmpty else {
                 throw SafeOutput.failure("The input holds no records that fit into a table")
@@ -513,14 +581,17 @@ public struct DocumentProcessor: Sendable {
         var row: [String] = []
         var field = String.UnicodeScalarView()
         var inQuotes = false
+        var wasQuoted = false
         let split = separator.unicodeScalars.first!
         let scalars = Array(text.unicodeScalars)
 
         func endRow() {
             row.append(String(field))
             field = String.UnicodeScalarView()
-            if row != [""] { rows.append(row) }
+            // An empty line is no row, but a line with "" is a row whose only cell is empty.
+            if row != [""] || wasQuoted { rows.append(row) }
             row = []
+            wasQuoted = false
         }
 
         var i = 0
@@ -535,6 +606,7 @@ public struct DocumentProcessor: Sendable {
                 }
             } else if scalar == "\"" && field.isEmpty {
                 inQuotes = true
+                wasQuoted = true
             } else if scalar == split {
                 row.append(String(field))
                 field = String.UnicodeScalarView()
@@ -546,14 +618,14 @@ public struct DocumentProcessor: Sendable {
             }
             i += 1
         }
-        if !field.isEmpty || !row.isEmpty { endRow() }
+        if !field.isEmpty || !row.isEmpty || wasQuoted { endRow() }
         return rows
     }
 
     /// RFC 4180 compliant delimited table serializer.
     public static func serializeDelimitedTable(headers: [String], rows: [[String: Any]], separator: String) -> String {
         guard !headers.isEmpty else { return "" }
-        let headerLine = headers.map { escapeDelimitedField($0, separator: separator) }.joined(separator: separator)
+        let headerLine = delimitedLine(headers, separator: separator)
         var lines: [String] = [headerLine]
 
         for row in rows {
@@ -575,11 +647,17 @@ public struct DocumentProcessor: Sendable {
                 } else {
                     str = "\(val)"
                 }
-                return escapeDelimitedField(str, separator: separator)
+                return str
             }
-            lines.append(fields.joined(separator: separator))
+            lines.append(delimitedLine(fields, separator: separator))
         }
         return lines.joined(separator: "\n") + "\n"
+    }
+
+    private static func delimitedLine(_ cells: [String], separator: String) -> String {
+        // Written as an empty line, a row with one empty cell would be skipped by every reader.
+        if cells == [""] { return "\"\"" }
+        return cells.map { escapeDelimitedField($0, separator: separator) }.joined(separator: separator)
     }
 
     private static func escapeDelimitedField(_ value: String, separator: String) -> String {
@@ -625,110 +703,278 @@ public struct DocumentProcessor: Sendable {
         }
     }
 
+    /// Reads what the drawing shows: the entities themselves and the blocks that they place. A block
+    /// is only a template, so its definition is not drawn at the spot where it was defined.
     public static func parseDXFEntities(_ dxf: String) -> [DXFEntity] {
         let rawLines = dxf
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
             .components(separatedBy: "\n")
 
-        var pairs: [(code: Int, value: String)] = []
+        var records: [DXFRecord] = []
         var i = 0
         while i + 1 < rawLines.count {
-            let codeStr = rawLines[i].trimmingCharacters(in: .whitespaces)
-            let valStr = rawLines[i + 1].trimmingCharacters(in: .whitespaces)
-            if let code = Int(codeStr) {
-                pairs.append((code, valStr))
-                i += 2
-            } else {
+            guard let code = Int(rawLines[i].trimmingCharacters(in: .whitespaces)) else {
                 i += 1
+                continue
+            }
+            let value = rawLines[i + 1]
+            if code == 0 {
+                records.append(DXFRecord(kind: value.trimmingCharacters(in: .whitespaces).uppercased()))
+            } else if !records.isEmpty {
+                records[records.count - 1].pairs.append((code, value))
+            }
+            i += 2
+        }
+
+        var blocks: [String: DXFBlock] = [:]
+        var drawn: [DXFRecord] = []
+        var section = ""
+        var block: (name: String, content: DXFBlock)?
+        for record in records {
+            switch record.kind {
+            case "SECTION":
+                section = record.text(2).uppercased()
+            case "ENDSEC":
+                section = ""
+            case "BLOCK":
+                block = (record.text(2).uppercased(), DXFBlock(baseX: record.number(10), baseY: record.number(20)))
+            case "ENDBLK":
+                if let block { blocks[block.name] = block.content }
+                block = nil
+            default:
+                if block != nil {
+                    block?.content.records.append(record)
+                } else if section.isEmpty || section == "ENTITIES" {
+                    drawn.append(record)
+                }
             }
         }
 
-        let entityTypes: Set<String> = ["LINE", "CIRCLE", "ARC", "LWPOLYLINE", "TEXT", "MTEXT"]
         var entities: [DXFEntity] = []
-        var idx = 0
+        var budget = 1_000_000
+        expandDXF(drawn, blocks: blocks, placement: DXFPlacement(), depth: 0, budget: &budget, into: &entities)
+        return entities
+    }
 
-        while idx < pairs.count {
-            let pair = pairs[idx]
-            guard pair.code == 0, entityTypes.contains(pair.value.uppercased()) else {
-                idx += 1
-                continue
-            }
-            let kind = pair.value.uppercased()
-            idx += 1
+    /// One object of a DXF file with its group codes.
+    private struct DXFRecord {
+        let kind: String
+        var pairs: [(code: Int, value: String)] = []
 
-            var x1: Double = 0, y1: Double = 0, x2: Double = 0, y2: Double = 0
-            var radius: Double = 0, startAng: Double = 0, endAng: Double = 360
-            var flags: Int = 0
-            var textVal: String = ""
-            var heightVal: Double = 12.0
-            var polyPoints: [(Double, Double)] = []
-            var pendingX: Double? = nil
+        func text(_ code: Int) -> String {
+            (pairs.first { $0.code == code }?.value ?? "").trimmingCharacters(in: .whitespaces)
+        }
 
-            while idx < pairs.count && pairs[idx].code != 0 {
-                let c = pairs[idx].code
-                let v = pairs[idx].value
-                switch c {
-                case 10:
-                    let d = Double(v) ?? 0
-                    x1 = d
-                    if kind == "LWPOLYLINE" {
-                        pendingX = d
-                    }
-                case 20:
-                    let d = Double(v) ?? 0
-                    y1 = d
-                    if kind == "LWPOLYLINE", let px = pendingX {
-                        polyPoints.append((px, d))
-                        pendingX = nil
-                    }
-                case 11:
-                    x2 = Double(v) ?? 0
-                case 21:
-                    y2 = Double(v) ?? 0
-                case 40:
-                    let d = Double(v) ?? 0
-                    radius = d
-                    if d > 0 { heightVal = d }
-                case 50:
-                    startAng = Double(v) ?? 0
-                case 51:
-                    endAng = Double(v) ?? 360
-                case 70:
-                    flags = Int(v) ?? 0
-                case 1:
-                    textVal = v
-                default:
-                    break
-                }
-                idx += 1
-            }
+        func number(_ code: Int, default fallback: Double = 0) -> Double {
+            pairs.first { $0.code == code }.flatMap { DXFRecord.number($0.value) } ?? fallback
+        }
 
-            switch kind {
+        /// Nil for what is no number, or no size that a drawing can have.
+        static func number(_ text: String) -> Double? {
+            Double(text.trimmingCharacters(in: .whitespaces)).flatMap { abs($0) < 1e15 ? $0 : nil }
+        }
+
+        var isClosed: Bool { (Int(text(70)) ?? 0) & 1 != 0 }
+
+        /// Seen from behind: the object stores its x values with the opposite sign.
+        var isMirrored: Bool { number(230, default: 1) < 0 }
+    }
+
+    private struct DXFBlock {
+        let baseX: Double
+        let baseY: Double
+        var records: [DXFRecord] = []
+    }
+
+    /// Where the objects of a block land in the drawing: scaled, turned, then moved.
+    private struct DXFPlacement {
+        var a = 1.0, b = 0.0, c = 0.0, d = 1.0, x = 0.0, y = 0.0
+
+        func point(_ px: Double, _ py: Double) -> (Double, Double) {
+            (a * px + c * py + x, b * px + d * py + y)
+        }
+
+        /// This placement after `inner`.
+        func after(_ inner: DXFPlacement) -> DXFPlacement {
+            let origin = point(inner.x, inner.y)
+            return DXFPlacement(a: a * inner.a + c * inner.b, b: b * inner.a + d * inner.b,
+                                c: a * inner.c + c * inner.d, d: b * inner.c + d * inner.d, x: origin.0, y: origin.1)
+        }
+
+        static let mirror = DXFPlacement(a: -1)
+
+        /// Size factor when circles stay circles and keep their direction, otherwise nil.
+        var evenScale: Double? {
+            let size = (a * a + b * b).squareRoot()
+            return size > 0 && abs(a - d) <= size * 1e-9 && abs(b + c) <= size * 1e-9 ? size : nil
+        }
+    }
+
+    private static func expandDXF(_ records: [DXFRecord], blocks: [String: DXFBlock], placement: DXFPlacement,
+                                  depth: Int, budget: inout Int, into entities: inout [DXFEntity]) {
+        for record in records {
+            // Blocks can place each other, so a small file could ask for billions of objects.
+            budget -= 1
+            guard budget > 0 else { return }
+            let own = record.isMirrored ? placement.after(.mirror) : placement
+            let x = record.number(10), y = record.number(20)
+
+            switch record.kind {
             case "LINE":
-                entities.append(.line(x1: x1, y1: y1, x2: x2, y2: y2))
-            case "CIRCLE":
-                if radius > 0 {
-                    entities.append(.circle(cx: x1, cy: y1, r: radius))
+                let start = placement.point(x, y), end = placement.point(record.number(11), record.number(21))
+                entities.append(.line(x1: start.0, y1: start.1, x2: end.0, y2: end.1))
+
+            case "CIRCLE", "ARC":
+                let radius = record.number(40)
+                guard radius > 0 else { continue }
+                let start = record.kind == "ARC" ? record.number(50) : 0
+                var sweep = record.kind == "ARC" ? (record.number(51, default: 360) - start).truncatingRemainder(dividingBy: 360) : 360
+                if sweep <= 0 { sweep += 360 }
+                let isFull = sweep >= 360 - 1e-9
+                if let scale = own.evenScale {
+                    let center = own.point(x, y)
+                    let turn = atan2(own.b, own.a) * 180 / .pi
+                    if isFull {
+                        entities.append(.circle(cx: center.0, cy: center.1, r: radius * scale))
+                    } else {
+                        let from = start + turn
+                        entities.append(.arc(cx: center.0, cy: center.1, r: radius * scale, startAngleDeg: from,
+                                             endAngleDeg: turn == 0 ? record.number(51, default: 360) : from + sweep))
+                    }
+                } else {
+                    // Mirrored or stretched: drawn as a fine line along the curve.
+                    let steps = max(2, Int((sweep / 5).rounded(.up)))
+                    let points = (0...steps).map { step -> (Double, Double) in
+                        let angle = (start + sweep * Double(step) / Double(steps)) * .pi / 180
+                        return own.point(x + radius * cos(angle), y + radius * sin(angle))
+                    }
+                    entities.append(.polyline(points: isFull ? Array(points.dropLast()) : points, closed: isFull))
                 }
-            case "ARC":
-                if radius > 0 {
-                    entities.append(.arc(cx: x1, cy: y1, r: radius, startAngleDeg: startAng, endAngleDeg: endAng))
-                }
+
             case "LWPOLYLINE":
-                if polyPoints.count >= 2 {
-                    entities.append(.polyline(points: polyPoints, closed: (flags & 1) != 0))
+                let points = dxfPolyline(record).map { own.point($0.0, $0.1) }
+                if points.count >= 2 {
+                    entities.append(.polyline(points: points, closed: record.isClosed))
                 }
+
             case "TEXT", "MTEXT":
-                if !textVal.isEmpty {
-                    entities.append(.text(x: x1, y: y1, height: heightVal, content: textVal))
+                let isMText = record.kind == "MTEXT"
+                let stored = record.number(40)
+                let height = stored > 0 ? stored : 12
+                // Long MTEXT is stored in pieces of 250 characters, the last one under code 1.
+                let text = record.pairs.filter { $0.code == 1 || (isMText && $0.code == 3) }.map(\.value).joined()
+                let size = (own.c * own.c + own.d * own.d).squareRoot()
+                for (index, line) in dxfTextLines(text, isMText: isMText).enumerated() where !line.isEmpty {
+                    let spot = own.point(x, y - Double(index) * height * 5 / 3)
+                    entities.append(.text(x: spot.0, y: spot.1, height: height * size, content: line))
                 }
+
+            case "INSERT", "DIMENSION":
+                // The picture of a dimension is a block too, already stored in its place.
+                guard depth < 16, let block = blocks[record.text(2).uppercased()] else { continue }
+                var inner = DXFPlacement()
+                if record.kind == "INSERT" {
+                    let angle = record.number(50) * .pi / 180
+                    let scaleX = record.number(41, default: 1), scaleY = record.number(42, default: 1)
+                    inner = DXFPlacement(a: cos(angle) * scaleX, b: sin(angle) * scaleX, c: -sin(angle) * scaleY, d: cos(angle) * scaleY)
+                    let base = inner.point(block.baseX, block.baseY)
+                    inner.x = x - base.0
+                    inner.y = y - base.1
+                }
+                expandDXF(block.records, blocks: blocks, placement: (record.kind == "INSERT" ? own : placement).after(inner),
+                          depth: depth + 1, budget: &budget, into: &entities)
+
             default:
                 break
             }
         }
+    }
 
-        return entities
+    /// The corners of a light polyline. A corner with a bulge (code 42) starts an arc to the next
+    /// one: the bulge is the tangent of a quarter of its angle.
+    private static func dxfPolyline(_ record: DXFRecord) -> [(Double, Double)] {
+        var corners: [(x: Double, y: Double, bulge: Double)] = []
+        var pendingX: Double?
+        for (code, value) in record.pairs {
+            let number = DXFRecord.number(value) ?? 0
+            switch code {
+            case 10:
+                pendingX = number
+            case 20:
+                if let x = pendingX { corners.append((x, number, 0)) }
+                pendingX = nil
+            case 42:
+                if !corners.isEmpty { corners[corners.count - 1].bulge = number }
+            default:
+                break
+            }
+        }
+        let isClosed = record.isClosed
+        var points: [(Double, Double)] = []
+        for (index, corner) in corners.enumerated() {
+            points.append((corner.x, corner.y))
+            guard corner.bulge != 0, isClosed || index + 1 < corners.count else { continue }
+            let next = corners[(index + 1) % corners.count]
+            let dx = next.x - corner.x, dy = next.y - corner.y
+            guard dx != 0 || dy != 0 else { continue }
+            let angle = 4 * atan(corner.bulge)
+            // Center of the arc, measured from the middle of the two corners.
+            let offset = (1 - corner.bulge * corner.bulge) / (4 * corner.bulge)
+            let centerX = (corner.x + next.x) / 2 - dy * offset
+            let centerY = (corner.y + next.y) / 2 + dx * offset
+            let steps = max(2, Int((abs(angle) * 36 / .pi).rounded(.up)))
+            for step in 1..<steps {
+                let turn = angle * Double(step) / Double(steps)
+                let fromX = corner.x - centerX, fromY = corner.y - centerY
+                points.append((centerX + fromX * cos(turn) - fromY * sin(turn), centerY + fromX * sin(turn) + fromY * cos(turn)))
+            }
+        }
+        return points
+    }
+
+    /// Readable text of TEXT and MTEXT, without the formatting codes.
+    private static func dxfTextLines(_ raw: String, isMText: Bool) -> [String] {
+        let source = raw
+            .replacingOccurrences(of: "%%c", with: "Ø", options: .caseInsensitive)
+            .replacingOccurrences(of: "%%d", with: "°", options: .caseInsensitive)
+            .replacingOccurrences(of: "%%p", with: "±", options: .caseInsensitive)
+            .replacingOccurrences(of: "%%[uo]", with: "", options: [.regularExpression, .caseInsensitive])
+        guard isMText else { return [source.trimmingCharacters(in: .whitespaces)] }
+
+        var out = ""
+        var rest = source[...]
+        while let ch = rest.popFirst() {
+            if ch == "{" || ch == "}" { continue }
+            guard ch == "\\", let code = rest.popFirst() else { out.append(ch); continue }
+            switch code {
+            case "P", "N", "X":
+                out.append("\n")
+            case "~":
+                out.append("\u{A0}")
+            case "\\", "{", "}":
+                out.append(code)
+            case "L", "l", "O", "o", "K", "k":
+                break
+            case "S", "A", "C", "c", "F", "f", "H", "Q", "T", "W", "p":
+                // These run to the next semicolon. Stacked fractions are written as 1/2.
+                let end = rest.firstIndex(of: ";") ?? rest.endIndex
+                if code == "S" {
+                    out += rest[..<end].map { "^#".contains($0) ? "/" : String($0) }.joined()
+                }
+                rest = end == rest.endIndex ? "" : rest[rest.index(after: end)...]
+            case "U":
+                if rest.first == "+", let value = UInt32(rest.dropFirst().prefix(4), radix: 16), let scalar = Unicode.Scalar(value) {
+                    out.unicodeScalars.append(scalar)
+                    rest = rest.dropFirst(5)
+                } else {
+                    out += "\\U"
+                }
+            default:
+                out += "\\\(code)"
+            }
+        }
+        return out.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
     }
 
     private static func computeDXFBounds(_ entities: [DXFEntity]) -> (minX: Double, minY: Double, maxX: Double, maxY: Double) {
@@ -1103,10 +1349,19 @@ public struct DocumentProcessor: Sendable {
     }
 
     private static func formatInline(_ text: String) -> String {
-        var result = escapeHTML(text)
-        result = result.replacingOccurrences(of: #"\*\*(.+?)\*\*"#, with: "<strong>$1</strong>", options: .regularExpression)
-        result = result.replacingOccurrences(of: #"\*(.+?)\*"#, with: "<em>$1</em>", options: .regularExpression)
-        result = result.replacingOccurrences(of: #"`(.+?)`"#, with: "<code>$1</code>", options: .regularExpression)
+        // Code is set aside first: a star inside it is a star. The marker cannot occur in the text.
+        var result = escapeHTML(text.replacingOccurrences(of: "\u{1A}", with: ""))
+        var code: [String] = []
+        while let span = result.range(of: #"`[^`]+`"#, options: .regularExpression) {
+            code.append("<code>\(result[span].dropFirst().dropLast())</code>")
+            result.replaceSubrange(span, with: "\u{1A}\(code.count - 1)\u{1A}")
+        }
+        // Stars with spaces on the inside, as in 5 * 3 * 2, are not emphasis.
+        result = result.replacingOccurrences(of: #"\*\*(?=\S)(.+?)(?<=\S)\*\*"#, with: "<strong>$1</strong>", options: .regularExpression)
+        result = result.replacingOccurrences(of: #"(?<!\*)\*(?=[^\s*])(.+?)(?<=[^\s*])\*(?!\*)"#, with: "<em>$1</em>", options: .regularExpression)
+        for (index, span) in code.enumerated() {
+            result = result.replacingOccurrences(of: "\u{1A}\(index)\u{1A}", with: span)
+        }
         return result
     }
 

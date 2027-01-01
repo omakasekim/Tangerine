@@ -83,6 +83,10 @@ enum YAMLText {
         /// Raw lines; `position` is the next one to read.
         var lines: [String]
         var position = 0
+        /// How deep the value being read is nested.
+        private var depth = 0
+        /// A few hundred bytes of brackets would otherwise use up the stack and end the app.
+        private static let deepest = 256
 
         init(_ text: String) {
             lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
@@ -144,6 +148,9 @@ enum YAMLText {
         }
 
         mutating func node(minimum: Int) throws -> Any {
+            depth += 1
+            defer { depth -= 1 }
+            guard depth <= Parser.deepest else { throw failure("lists and maps are nested too deeply") }
             guard let line = try peek() else { return NSNull() }
             if line.text == "-" || line.text.hasPrefix("- ") { return try sequence(indent: line.indent) }
             if try keyEnd(line.text) != nil { return try mapping(indent: line.indent) }
@@ -231,7 +238,7 @@ enum YAMLText {
             return text
         }
 
-        static func closingQuote(_ text: String, from start: String.Index) -> String.Index? {
+        static func closingQuote<Text: StringProtocol>(_ text: Text, from start: String.Index) -> String.Index? {
             let quote = text[start]
             var index = text.index(after: start)
             while index < text.endIndex {
@@ -302,13 +309,16 @@ enum YAMLText {
                 return try quoted(text)
             case "[", "{":
                 var full = text
-                while !Parser.isBalanced(full) {
+                var brackets = Brackets()
+                brackets.read(text)
+                while brackets.open > 0 || brackets.quote != nil {
                     guard let next = try peek() else { throw failure("an inline list or map is not closed") }
+                    brackets.read(" " + next.text)
                     full += " " + next.text
                     position += 1
                 }
                 var scanner = full[...]
-                let result = try flow(&scanner)
+                let result = try flow(&scanner, level: depth + 1)
                 guard scanner.allSatisfy({ $0 == " " }) else { throw failure("unexpected text after an inline list or map") }
                 return result
             case "&", "*", "!":
@@ -317,11 +327,15 @@ enum YAMLText {
                 throw failure("a plain text cannot start with '\(first)'")
             default:
                 var full = text
-                // A plain text may continue on deeper lines.
+                // A plain text may continue on deeper lines. A line break there is a space, and
+                // every empty line is a line break.
+                var start = position
                 while let next = try peek(), next.indent > parentIndent {
                     if try keyEnd(next.text) != nil { throw failure("unexpected mapping inside a text") }
-                    full += " " + next.text
+                    let empty = lines[start..<position].filter { $0.allSatisfy(\.isWhitespace) }.count
+                    full += (empty == 0 ? " " : String(repeating: "\n", count: empty)) + next.text
                     position += 1
+                    start = position
                 }
                 return Parser.plain(full)
             }
@@ -371,23 +385,45 @@ enum YAMLText {
             return out + "\n" + (flags.contains("+") ? String(repeating: "\n", count: max(0, trailing - (position >= lines.count ? 1 : 0))) : "")
         }
 
-        static func isBalanced(_ text: String) -> Bool {
-            var depth = 0
-            var index = text.startIndex
-            var previous: Character = " "
-            while index < text.endIndex {
-                let ch = text[index]
-                if (ch == "\"" || ch == "'") && " [{,:".contains(previous) {
-                    guard let close = closingQuote(text, from: index) else { return false }
-                    index = close
-                } else if ch == "[" || ch == "{" { depth += 1 } else if ch == "]" || ch == "}" { depth -= 1 }
-                previous = ch
-                index = text.index(after: index)
+        /// Open brackets and quotes of an inline list or map, read line by line.
+        struct Brackets {
+            private(set) var open = 0
+            private(set) var quote: Character?
+            private var previous: Character = " "
+
+            mutating func read(_ text: String) {
+                var index = text.startIndex
+                while index < text.endIndex {
+                    let ch = text[index]
+                    let next = text.index(after: index)
+                    index = next
+                    if let current = quote {
+                        if ch == "\\" && current == "\"" {
+                            if next < text.endIndex { index = text.index(after: next) }
+                        } else if ch == current {
+                            if current == "'", next < text.endIndex, text[next] == "'" {
+                                index = text.index(after: next)
+                            } else {
+                                quote = nil
+                                previous = ch
+                            }
+                        }
+                        continue
+                    }
+                    if (ch == "\"" || ch == "'") && " [{,:".contains(previous) {
+                        quote = ch
+                    } else if ch == "[" || ch == "{" {
+                        open += 1
+                    } else if ch == "]" || ch == "}" {
+                        open -= 1
+                    }
+                    previous = ch
+                }
             }
-            return depth <= 0
         }
 
-        func flow(_ rest: inout Substring) throws -> Any {
+        func flow(_ rest: inout Substring, level: Int) throws -> Any {
+            guard level <= Parser.deepest else { throw failure("lists and maps are nested too deeply") }
             func skip() { rest = rest.drop { $0 == " " } }
             skip()
             guard let first = rest.first else { throw failure("an inline list or map is not complete") }
@@ -397,7 +433,7 @@ enum YAMLText {
                 while true {
                     skip()
                     if rest.first == "]" { rest.removeFirst(); return list }
-                    list.append(try flow(&rest))
+                    list.append(try flow(&rest, level: level + 1))
                     skip()
                     if rest.first == "," { rest.removeFirst() } else if rest.first != "]" { throw failure("expected ',' or ']'") }
                 }
@@ -414,7 +450,7 @@ enum YAMLText {
                     rest.removeFirst()
                     skip()
                     guard map[key.text] == nil else { throw failure("the key '\(key.text)' appears twice") }
-                    map[key.text] = rest.first == "," || rest.first == "}" ? NSNull() : try flow(&rest)
+                    map[key.text] = rest.first == "," || rest.first == "}" ? NSNull() : try flow(&rest, level: level + 1)
                     skip()
                     if rest.first == "," { rest.removeFirst() } else if rest.first != "}" { throw failure("expected ',' or '}'") }
                 }
@@ -425,11 +461,10 @@ enum YAMLText {
 
         private func flowText(_ rest: inout Substring, isKey: Bool) throws -> (text: String, isQuoted: Bool) {
             if let quote = rest.first, quote == "\"" || quote == "'" {
-                let text = String(rest)
-                guard let close = Parser.closingQuote(text, from: text.startIndex) else { throw failure("a quoted text is not closed") }
-                let length = text.distance(from: text.startIndex, to: close) + 1
-                rest = rest.dropFirst(length)
-                return (try quoted(String(text.prefix(length))), true)
+                guard let close = Parser.closingQuote(rest, from: rest.startIndex) else { throw failure("a quoted text is not closed") }
+                let text = String(rest[...close])
+                rest = rest[rest.index(after: close)...]
+                return (try quoted(text), true)
             }
             if let first = rest.first, "&*!".contains(first) { throw failure("anchors, aliases and tags are not supported") }
             var out = ""
@@ -462,8 +497,14 @@ enum YAMLText {
                 return NSNumber(value: number)
             }
             if text.range(of: #"^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][-+]?[0-9]+)?$"#, options: .regularExpression) != nil,
-               text.filter(\.isNumber).count <= 15 {
-                return NSDecimalNumber(string: text, locale: Locale(identifier: "en_US_POSIX"))
+               text.filter(\.isNumber).count <= 15, let number = Double(text), number.isFinite {
+                if (1e-100...1e100).contains(abs(number)) {
+                    return NSDecimalNumber(string: text, locale: Locale(identifier: "en_US_POSIX"))
+                }
+                // Decimal numbers end near 1e127; what lies beyond them would become "not a number".
+                // A text that is not zero but was read as zero is too small for any number.
+                let isZero = text.prefix { $0 != "e" && $0 != "E" }.allSatisfy { "-0.".contains($0) }
+                if isZero || number != 0 { return NSNumber(value: isZero ? 0 : number) }
             }
             return text
         }
