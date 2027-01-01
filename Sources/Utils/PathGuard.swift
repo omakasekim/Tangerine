@@ -237,15 +237,12 @@ public struct PathGuard: Sendable {
 
     /// Validates archive members. A symbolic link's target is resolved from the link's own
     /// directory; a hard link's target is another member path, so it is resolved from the
-    /// archive root (as `tar` does). Both must stay inside the root and must not pass through
-    /// another link member.
+    /// archive root (as `tar` does). Targets are followed through the archive's other links, the
+    /// way the system will follow them once everything is extracted, and must stay inside the root.
     public static func validateArchiveEntryPaths(_ entries: [(path: String, linkTarget: String?, isHardLink: Bool)]) throws {
         // Members that are links; nothing may be extracted underneath one, because a link
         // that legitimately points at the root would let a nested link step outside it.
-        var linkPaths = Set<String>()
-        for (rawPath, linkTarget, _) in entries where !(linkTarget ?? "").isEmpty {
-            linkPaths.insert(normalizedMemberPath(rawPath))
-        }
+        let links = try ArchiveLinks(entries)
 
         for (rawPath, linkTarget, isHardLink) in entries {
             let trimmed = rawPath.trimmingCharacters(in: .newlines)
@@ -269,24 +266,13 @@ public struct PathGuard: Sendable {
                 }
             }
 
-            let components = trimmed.split(separator: "/", omittingEmptySubsequences: false)
-            var depth = 0
-            for comp in components {
-                if comp == ".." {
-                    throw PathGuardError.unsafeArchiveEntry(trimmed)
-                }
-                if !comp.isEmpty && comp != "." {
-                    depth += 1
-                }
+            if trimmed.split(separator: "/").contains("..") {
+                throw PathGuardError.unsafeArchiveEntry(trimmed)
             }
 
-            if !linkPaths.isEmpty {
-                let parts = normalizedMemberPath(trimmed).split(separator: "/")
-                if parts.count > 1 {
-                    for end in 1..<parts.count where linkPaths.contains(parts[0..<end].joined(separator: "/")) {
-                        throw PathGuardError.unsafeArchiveEntry(trimmed)
-                    }
-                }
+            let member = ArchiveLinks.key(trimmed)
+            if links.passesThroughLink(member) {
+                throw PathGuardError.unsafeArchiveEntry(trimmed)
             }
 
             // Check symlink / hardlink target escapes
@@ -301,39 +287,102 @@ public struct PathGuard: Sendable {
                 }
                 if isHardLink {
                     // A hard link names another member; going through a link member on the way could
-                    // leave the root even when the path looks contained. Linking to a link member is fine.
-                    let targetParts = normalizedMemberPath(target).split(separator: "/")
-                    if targetParts.count > 1 {
-                        for end in 1..<targetParts.count where linkPaths.contains(targetParts[0..<end].joined(separator: "/")) {
-                            throw PathGuardError.unsafeSymlinkTarget(entry: trimmed, target: target)
-                        }
+                    // leave the root even when the path looks contained.
+                    if links.passesThroughLink(ArchiveLinks.key(target)) || !links.staysInside(target, from: []) {
+                        throw PathGuardError.unsafeSymlinkTarget(entry: trimmed, target: target)
                     }
                 }
-                // A symlink resolves from the parent directory of the entry, a hard link from the archive root.
-                let entryDirDepth = isHardLink ? 0 : max(0, depth - 1)
-                var currentDepth = entryDirDepth
-                for comp in target.split(separator: "/", omittingEmptySubsequences: true) {
-                    if comp == "." {
-                        continue
-                    } else if comp == ".." {
-                        currentDepth -= 1
-                        if currentDepth < 0 {
-                            throw PathGuardError.unsafeSymlinkTarget(entry: trimmed, target: target)
-                        }
-                    } else {
-                        currentDepth += 1
-                    }
+                // A hard link to a symbolic link is that same link in another folder, so its target
+                // now starts somewhere else.
+                if let followed = links.targets[member], !links.staysInside(followed, from: Array(member.dropLast())) {
+                    throw PathGuardError.unsafeSymlinkTarget(entry: trimmed, target: target)
                 }
             }
         }
     }
 
-    /// Member path without "." components, empty components or a trailing slash.
-    private static func normalizedMemberPath(_ raw: String) -> String {
-        raw.trimmingCharacters(in: .newlines)
-            .split(separator: "/", omittingEmptySubsequences: true)
-            .filter { $0 != "." }
-            .joined(separator: "/")
+    /// The links of one archive, looked up the way a Mac disk does: names that differ only in
+    /// case or in how an accent is stored are the same file there.
+    private struct ArchiveLinks {
+        /// Paths of all links, symbolic and hard.
+        private var paths = Set<[String]>()
+        /// Targets of the members that will be symbolic links on disk.
+        private(set) var targets: [[String]: String] = [:]
+
+        init(_ entries: [(path: String, linkTarget: String?, isHardLink: Bool)]) throws {
+            var hardLinks: [[String]: [String]] = [:]
+            func add(_ target: String, at member: [String], named path: String) throws {
+                // Two links in one place: which of them remains depends on the unpacker.
+                if let other = targets[member], other != target { throw PathGuardError.unsafeArchiveEntry(path) }
+                targets[member] = target
+            }
+            for (path, linkTarget, isHardLink) in entries {
+                guard let target = linkTarget, !target.isEmpty else { continue }
+                let member = ArchiveLinks.key(path)
+                paths.insert(member)
+                if isHardLink {
+                    hardLinks[member] = ArchiveLinks.key(target)
+                } else {
+                    try add(target, at: member, named: path)
+                }
+            }
+            for (path, linkTarget, isHardLink) in entries where isHardLink && !(linkTarget ?? "").isEmpty {
+                let member = ArchiveLinks.key(path)
+                var original = hardLinks[member]
+                for _ in 0..<ArchiveLinks.limit {
+                    guard let next = original.flatMap({ hardLinks[$0] }) else { break }
+                    original = next
+                }
+                if let target = original.flatMap({ targets[$0] }) { try add(target, at: member, named: path) }
+            }
+            // A file or folder in the place of a symbolic link leaves the same doubt.
+            if !targets.isEmpty {
+                for (path, linkTarget, _) in entries where (linkTarget ?? "").isEmpty && targets[ArchiveLinks.key(path)] != nil {
+                    throw PathGuardError.unsafeArchiveEntry(path)
+                }
+            }
+        }
+
+        /// As many links as macOS follows for one path, and some more.
+        private static let limit = 64
+
+        /// The parts of a path, without "." and empty parts, in the form they are compared in.
+        static func key(_ path: String) -> [String] {
+            path.trimmingCharacters(in: .newlines)
+                .split(separator: "/", omittingEmptySubsequences: true)
+                .filter { $0 != "." }
+                .map { part in
+                    let visible = String(String.UnicodeScalarView(part.unicodeScalars.filter { !$0.properties.isDefaultIgnorableCodePoint }))
+                    return visible.uppercased().lowercased().decomposedStringWithCanonicalMapping
+                }
+        }
+
+        func passesThroughLink(_ member: [String]) -> Bool {
+            guard !paths.isEmpty, member.count > 1 else { return false }
+            return (1..<member.count).contains { paths.contains(Array(member[0..<$0])) }
+        }
+
+        /// Follows `target` from `folder`, link by link. False as soon as a step leaves the root,
+        /// and for links that lead around in a circle.
+        func staysInside(_ target: String, from folder: [String]) -> Bool {
+            var place = folder
+            var steps = Array(ArchiveLinks.key(target).reversed())
+            var followed = 0
+            while let step = steps.popLast() {
+                if step == ".." {
+                    if place.isEmpty { return false }
+                    place.removeLast()
+                    continue
+                }
+                place.append(step)
+                guard let next = targets[place] else { continue }
+                followed += 1
+                if followed > ArchiveLinks.limit || next.hasPrefix("/") { return false }
+                place.removeLast()
+                steps += ArchiveLinks.key(next).reversed()
+            }
+            return true
+        }
     }
 
     /// Inspects a ZIP or TAR/GZIP/TGZ archive on disk before extraction and throws if unsafe.
