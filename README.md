@@ -47,7 +47,7 @@
 | CSV, TSV, JSON, JSONL, YAML | each other, and PDF as plain text |
 | SRT, VTT, ASS, SSA | SRT, VTT, TXT |
 | SVG | PDF, PNG |
-| DXF (lines, circles, arcs, light polylines and text; other entities are not drawn) | SVG, PDF, PNG |
+| DXF (lines, circles, arcs, light polylines, text, dimensions and placed blocks; other entities are not drawn) | SVG, PDF, PNG |
 | ZIP, TAR, GZ, BZ2, XZ, 7Z, RAR, ISO, CAB | ZIP, TAR, TAR.GZ (archives are repacked) |
 | Folders and everything else | ZIP |
 
@@ -59,6 +59,13 @@ Tangerine brings its own `ffmpeg` and `cwebp` for the formats macOS cannot write
 YAML with anchors, tags or several documents is refused instead of being read incompletely.
 
 ---
+
+## What's New in 0.5.1
+
+* **Archive links**: a link that left the extraction folder by going through a second link, or through a name that differs only in upper and lower case, was accepted. Such archives are now refused.
+* **Redaction**: on a picture that was also cropped or given a background, the black box landed beside the marked area and left it readable.
+* **No crashes**: a damaged time in a subtitle file, deeply nested YAML and very large YAML numbers ended the app.
+* **Correct results**: subtitles keep `&` and `<`, tables keep rows with an empty cell, and DXF drawings show blocks where they are placed and rounded corners round.
 
 ## What's New in 0.5.0
 

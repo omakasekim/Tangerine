@@ -2,6 +2,28 @@
 
 All notable changes to Tangerine are documented in this file.
 
+## [0.5.1] - 2027-01-02
+
+### Security
+- `PathGuard` checked every archive link by itself. A link that goes through another link of the archive (`a/b/c/u -> ../../..`, then `evil -> a/b/c/u/../../../etc/passwd`) could point outside the extraction folder. Links are now followed through each other, as the system does after extraction.
+- Names that differ only in case or in the way an accent is stored are one file on a Mac disk, but were compared as different ones: `d/l -> ..` followed by `D/L/x -> ../..` was accepted. They are now compared as the disk does, and an archive that puts something else in the place of a link is refused.
+- A TAR hard link to a symbolic link puts that link into another folder, where its target can leave the extraction folder. It is now checked there as well.
+- Redaction boxes were placed by the size of the saved picture. When the picture was also cropped or got a background, the box missed the marked area. It now covers what was marked.
+
+### Fixed: crashes
+- Subtitles: a time without seconds (`00:00:.`) or with a huge number ended the app. Such lines are skipped.
+- YAML: thousands of nested brackets or dashes ended the app. More than 256 levels are refused with the line number.
+- YAML: numbers beyond 1e127, such as `1e200`, became `NaN`, which JSON cannot hold.
+
+### Fixed: wrong results
+- SRT and ASS to VTT: `&`, `<` and `>` are escaped, since players drop what looks like a tag (`I <3 you`). `<font>` and `{\an8}` are removed there and in TXT.
+- VTT to SRT and TXT: voice and class tags are removed, and `&amp;` becomes `&`.
+- ASS: drawing commands no longer appear as text, `\h` is a space, and cues are written in the order of their times.
+- CSV and TSV: a row whose only cell is empty was dropped.
+- YAML: an empty line inside a plain text is a line break. A long inline list took time with the square of its length: 20,000 entries needed over a minute and now take under a second.
+- Markdown: stars inside `code` stay, and `5 * 3 * 2` is no longer emphasis.
+- DXF: blocks were drawn once at the place of their definition instead of where the drawing puts them, with their scale and rotation. Mirrored objects, rounded polyline corners, full-circle arcs and long MTEXT are drawn too, and MTEXT no longer shows its formatting codes.
+
 ## [0.5.0] - 2026-12-24
 
 ### Fixed: lost or damaged files
