@@ -67,6 +67,16 @@ final class WatchFolderTests: XCTestCase {
         XCTAssertNil(RedactionBox.normalized(from: CGPoint(x: 700, y: 10), to: CGPoint(x: 900, y: 40), in: size))
     }
 
+    func testMarkedAreaFollowsTheCrop() {
+        let picture = CGSize(width: 400, height: 200)
+        let box = RedactionBox(rect: CGRect(x: 0.5, y: 0.5, width: 0.25, height: 0.25), isRedaction: true)
+        // Pixels 200 to 300 across and 100 to 150 down. Bitmaps are measured from the bottom.
+        XCTAssertEqual(box.placed(in: picture, crop: CGRect(origin: .zero, size: picture), padding: 0), CGRect(x: 200, y: 50, width: 100, height: 50))
+        XCTAssertEqual(box.placed(in: picture, crop: CGRect(x: 150, y: 80, width: 100, height: 100), padding: 0), CGRect(x: 50, y: 30, width: 50, height: 50))
+        XCTAssertEqual(box.placed(in: picture, crop: CGRect(origin: .zero, size: picture), padding: 30), CGRect(x: 230, y: 80, width: 100, height: 50))
+        XCTAssertNil(box.placed(in: picture, crop: CGRect(x: 0, y: 0, width: 100, height: 100), padding: 0))
+    }
+
     func testRemoteContentIsNotLoadedFromHTML() {
         let html = "<img src=\"https://t.example/p.gif\"><img src='local.png'><script>x</script><link href=//t.example/a.css><p style=\"background:url(http://t.example/b.png)\">Text</p><a href=\"https://example.com\">link</a>"
         let clean = DocumentProcessor.withoutRemoteContent(html)

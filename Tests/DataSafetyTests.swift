@@ -616,4 +616,20 @@ final class DataSafetyTests: XCTestCase {
         XCTAssertLessThan(Fixtures.pixel(image, 0.75, 0.2)[0], 30, "the marked area is still readable")
         XCTAssertTrue(Fixtures.isGreen(Fixtures.pixel(image, 0.75, 0.8)), "something else was covered")
     }
+
+    @MainActor
+    func testRedactionCoversWhatWasMarkedInACroppedPicture() async throws {
+        try Fixtures.photo(at: file("photo.jpg"))
+        let editor = ImageEditorViewModel(url: file("photo.jpg"), initialMode: .annotate)
+        // Keeps the upper half, 40 x 40, where the whole right side is red and marked.
+        editor.cropHeightPx = 40
+        editor.cropOffsetYPx = 0
+        editor.redactions = [RedactionBox(rect: CGRect(x: 0.5, y: 0, width: 0.5, height: 0.5), isRedaction: true)]
+        let saved = await editor.executeSave()
+        let image = try Fixtures.image(try XCTUnwrap(saved))
+        XCTAssertEqual([image.width, image.height], [40, 40])
+        for y in [0.1, 0.5, 0.9] {
+            XCTAssertLessThan(Fixtures.pixel(image, 0.75, y)[0], 30, "the marked area is still readable")
+        }
+    }
 }

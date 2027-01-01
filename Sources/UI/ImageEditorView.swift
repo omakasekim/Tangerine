@@ -47,6 +47,18 @@ public struct RedactionBox: Identifiable, Equatable {
         return CGRect(x: visible.minX / size.width, y: visible.minY / size.height,
                       width: visible.width / size.width, height: visible.height / size.height)
     }
+
+    /// The same area in the saved picture, measured from the bottom like a bitmap: `crop` is the part
+    /// of the whole picture that is kept, in pixels from its top left corner, and `padding` the border
+    /// around it. Nil when the area was cropped away.
+    func placed(in picture: CGSize, crop: CGRect, padding: CGFloat) -> CGRect? {
+        let marked = CGRect(x: rect.minX * picture.width, y: rect.minY * picture.height,
+                            width: rect.width * picture.width, height: rect.height * picture.height)
+            .integral.intersection(crop)
+        guard !marked.isNull, !marked.isEmpty else { return nil }
+        return CGRect(x: marked.minX - crop.minX + padding, y: crop.maxY - marked.maxY + padding,
+                      width: marked.width, height: marked.height).integral
+    }
 }
 
 @MainActor
@@ -187,12 +199,9 @@ public final class ImageEditorViewModel: ObservableObject {
 
         // Draw redactions
         for red in redactions {
-            let rx = red.rect.origin.x * CGFloat(finalW)
-            // Boxes are measured from the top like the preview, the bitmap from the bottom.
-            let ry = (1 - red.rect.origin.y - red.rect.size.height) * CGFloat(finalH)
-            let rw = red.rect.size.width * CGFloat(finalW)
-            let rh = red.rect.size.height * CGFloat(finalH)
-            let rRect = CGRect(x: rx, y: ry, width: rw, height: rh).integral
+            // The boxes were drawn on the whole picture, whatever is cropped or added around it.
+            let padding = currentMode == .background ? bgPadding : 0
+            guard let rRect = red.placed(in: CGSize(width: origW, height: origH), crop: cropRect, padding: padding) else { continue }
 
             if red.isRedaction {
                 context.setFillColor(NSColor.black.cgColor)
